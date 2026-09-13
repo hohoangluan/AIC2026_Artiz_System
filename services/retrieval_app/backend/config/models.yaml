@@ -1,0 +1,18 @@
+# Đổi model = sửa đúng một dòng ở đây, không đụng code.
+#
+# Key theo VAI TRÒ chứ không theo bài toán: cách tìm (simi/chain) và bài toán
+# nộp (KIS/Q&A/TRAKE) là hai trục độc lập, nên một bảng "kis:/qa:/trake:" sẽ
+# luôn có ba dòng giống hệt nhau.
+#
+# search.retriever: tên phải có trong core/models/registry.py. Registry giữ luôn
+#   tên collection Milvus và số chiều đi kèm, nên không thể encode bằng model này
+#   rồi search nhầm collection của model khác.
+# llm.*: tên model Gemini, gọi qua REST. Thiếu GEMINI_API_KEY thì các tính năng
+#   này tự tắt, retrieval vẫn chạy bình thường. Free tier tính quota THEO TỪNG
+#   MODEL, nên đụng trần 1.500 req/ngày thì đổi một trong hai sang
+#   gemini-3.1-flash-lite để có túi quota thứ hai.
+search:
+  retriever: siglip2
+llm:
+  rewriter: gemini-3.5-flash-lite
+  vlm: gemini-3.5-flash-lite

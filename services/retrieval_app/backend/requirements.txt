@@ -1,0 +1,15 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+websockets==15.0.1
+pydantic==2.10.6
+httpx==0.28.1
+PyYAML==6.0.2
+pymongo==4.9.2
+elasticsearch==9.0.1
+pymilvus==2.6.1
+numpy==1.26.4
+Pillow==10.4.0
+opencv-python-headless==4.10.0.84
+transformers==4.46.3
+sentencepiece>=0.2,<0.3
+# Install torch separately for the CUDA version used by your machine.

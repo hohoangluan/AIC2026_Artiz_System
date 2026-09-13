@@ -1,0 +1,35 @@
+paddle:
+  # run.sh always passes --input pointing at
+  # ../../offline/02_keyframe_extraction/benchmark/<PIPELINE> -- this is only the
+  # fallback for calling run_ocr.py directly without the wrapper script.
+  input_dir: "../../offline/02_keyframe_extraction/benchmark_batch1_v2/pipeline_g"
+  # VietOCR result (every non-empty box, no confidence filter, see
+  # ocr/paddle_engine.py) -- this is what stage 2 corrects.
+  output_file: "./output/output_vietocr.json"
+  # Paddle's own recognizer output, untouched by the fallback above -- kept
+  # only for comparing the two recognizers, not consumed by stage 2.
+  output_file_paddle_origin: "./output/output_paddle_origin.json"
+
+  # 0 = no limit (process every frame found in input_dir)
+  limit: 0
+
+  # Save output_file every N frames and resume from it on restart. 0 disables.
+  checkpoint_every: 5000
+
+  # CLAHE + auto news-band crop before OCR. Measured HARMFUL on this dataset
+  # (48/60 test frames corrupted, several lost the channel logo/timestamp
+  # entirely) -- the crop heuristic was tuned for a different show's layout.
+  # Leave false unless re-tuned (roi_top_pct/roi_bottom_pct/news_band_ratio
+  # in frame_skip.py) and re-validated for the source in use.
+  preprocess: false
+
+  ocr:
+    lang: "vi"
+    # PP-OCRv6 ignores `lang` entirely (en/vi byte-identical) and its marks
+    # are often wrong (see paddleocr-vietnamese-charset-gap memory) -- kept
+    # as-is, no ascii-stripping workaround; stage 2 restores correct marks
+    # from the image regardless.
+    ocr_version: null   # omit for paddleocr's current default (PP-OCRv6 as of 3.7.0)
+    # Measured to NOT fix word-merging ("TINCHINH"-type errors) -- kept only
+    # as an escape hatch, do not set without re-testing (see memory).
+    unclip_ratio: null

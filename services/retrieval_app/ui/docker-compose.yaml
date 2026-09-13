@@ -1,0 +1,27 @@
+# Tên project phải KHÁC "retrieval" — đó là project của stack DB (rs-milvus,
+# rs-mongodb, ...). Trùng tên thì compose coi chúng là orphan và một lệnh
+# `down` hay `--remove-orphans` sẽ xoá sạch database.
+name: retrieval-ui
+
+services:
+  ui:
+    container_name: rs-ui
+    profiles: ["serve"]
+    restart: unless-stopped
+    build: { context: ., dockerfile: Dockerfile }
+    ports: ["8444:5173"]
+    environment:
+      # Trình duyệt gọi thẳng backend, không qua proxy của Vite: dev server chạy
+      # trong container rootless Docker và không route được ra host. Backend đã
+      # bật CORS "*". Để trống thì UI tự suy ra <hostname đang mở UI>:8445.
+      VITE_API_BASE: ${VITE_API_BASE:-}
+    volumes:
+      - ./src:/app/src
+      - ./index.html:/app/index.html
+      - ./vite.config.ts:/app/vite.config.ts
+      # node_modules để trong named volume: bind mount cả /app sẽ che mất
+      # node_modules đã cài trong image, và binary native của alpine khác host.
+      - ui_node_modules:/app/node_modules
+
+volumes:
+  ui_node_modules:

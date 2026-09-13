@@ -1,0 +1,698 @@
+
+.pose-joint-layer{position:absolute;z-index:4;inset:0;pointer-events:none}.joint-handle{position:absolute;width:16px;height:16px;margin:-8px 0 0 -8px;padding:0;border:2px solid #fff;border-radius:50%;background:var(--accent);box-shadow:0 0 0 1px rgba(18,24,38,.35),0 2px 6px rgba(18,24,38,.25);cursor:grab;pointer-events:auto;touch-action:none}.joint-handle:hover{background:var(--accent)}.joint-handle:active{cursor:grabbing}.joint-handle.root{width:20px;height:20px;margin:-10px 0 0 -10px;background:#e02832}.joint-handle.rotate{background:var(--accent);cursor:alias}.joint-handle.scale{background:#1a9f6c;cursor:nwse-resize}
+/* Dải "Team picks" — xem nhanh giỏ của cả 5 người (kể cả mình) đang giữ gì,
+   không phụ thuộc kết quả tìm hiện tại (theo yêu cầu người dùng).
+   MỘT khuôn DUY NHẤT cho KIS/QA lẫn TRAKE (2026-08-21, theo yêu cầu người
+   dùng "thiết kế 1 dạng chung... nhìn nó không giống nhau") — mọi card ở đây
+   là `.chain-row.team-strip-item`, tái dùng NGUYÊN `.chain-row`/`.chain-frames`
+   của chainCard ở lưới kết quả chính (header = tên + hành động cho CẢ khối,
+   thân = từng ảnh riêng), không còn overlay tên đè lên ảnh kiểu cũ. KIS/QA
+   chỉ khác TRAKE ở chỗ thân chỉ có ĐÚNG một ảnh. */
+.team-strip{padding:8px 64px 8px 12px;border-bottom:1px solid var(--border)}
+/* align-items:flex-start — mặc định flex là stretch, tức mọi item trong hàng
+   bị kéo cao bằng đúng item CAO NHẤT. Không có dòng này thì card KIS/QA
+   (1 ảnh, thấp) bị kéo giãn theo chiều cao khối TRAKE (nhiều ảnh) bên cạnh. */
+.team-strip-row{display:flex;align-items:flex-start;gap:8px;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+.team-strip-row::-webkit-scrollbar{height:5px}
+.team-strip-row::-webkit-scrollbar-track{background:transparent}
+.team-strip-row::-webkit-scrollbar-thumb{background:var(--border);border-radius:5px}
+.team-strip-item{flex:0 0 auto}
+/* Header MỘT HÀNG NGANG (2026-08-21, theo yêu cầu người dùng) — khác
+   `.chain-row header` gốc ở lưới kết quả (xếp DỌC: tên rồi tới hàng nút bên
+   dưới, đủ chỗ vì card ở đó rộng hơn nhiều). Ở team-strip tên bên TRÁI, cụm
+   nút hành động bên PHẢI, cùng một hàng — khớp cỡ card hẹp hơn. */
+/* `.chain-row.team-strip-item header` (2 class trên CÙNG thẻ) chứ không
+   `.team-strip-item header` — độ đặc trưng CSS của selector 1-class bằng hệt
+   `.chain-row header` (gốc, định nghĩa flex-direction:column, nằm SAU trong
+   file) nên bị nó thắng theo thứ tự file, ghi đè mất flex-direction:row. */
+.chain-row.team-strip-item header{flex-direction:row;align-items:center;justify-content:space-between;gap:6px}
+/* Tên KHÔNG flex:1 nữa — nhường phần co giãn cho .chain-row-actions, vì ô
+   nhập answer Q&A (thay nút 🚀 khi bấm, task=qa) cần chỗ để hiện hết chữ
+   "Type answer, Enter to submit" thay vì bị ép hẹp theo khổ nút icon 26px cũ
+   (2026-08-21, theo yêu cầu người dùng "áp dụng dynamic box"). Tên vẫn co
+   được (ellipsis) nếu cực hẹp, chỉ không còn tự CHIẾM chỗ của ô nhập. */
+.team-strip-item header b{flex:0 1 auto;min-width:0}
+.team-strip-item header b span{margin-left:5px;color:var(--text-muted);font-weight:600}
+/* Cụm nút bên phải header — flex:1 để CHIẾM hết phần còn lại của hàng khi
+   bên trong là ô nhập answer (dynamic box, giãn theo khổ card thật), nhưng
+   justify-content:flex-end giữ 2 nút icon nghỉ vẫn dồn sát mép phải như cũ
+   khi bên trong chỉ có 🚀/× (không đổi hình thức mặc định). */
+.team-strip-item .chain-row-actions{flex:1 1 auto;min-width:0;justify-content:flex-end}
+.team-strip-item .chain-row-actions>button{flex:none;width:26px;height:26px;padding:0;gap:0}
+/* .chain-frames mặc định xếp DỌC (chainCard ở lưới kết quả) — ở team-strip
+   luôn xếp NGANG, ảnh LỚN HƠN thumbnail gốc (2026-08-21, theo yêu cầu người
+   dùng "ảnh to hơn"), để card KIS/QA (1 ảnh) và TRAKE (nhiều ảnh) cao xấp xỉ
+   nhau thay vì TRAKE cao vọt lên vì xếp chồng dọc. */
+.team-strip-item .chain-frames{flex-direction:row;padding:8px;gap:6px}
+.team-strip-item .chain-frames .result-card{flex:0 0 160px;position:relative}
+/* card-actions (✏ sửa + 🚀 nộp riêng frame này) dùng đúng vị trí mặc định
+   top:7/right:7 (base .card-actions) — không còn × nào trên ảnh để tránh
+   nữa (× xoá CẢ khối đã chuyển hẳn lên header, xem .team-remove-chain). */
+/* Trùng video (khác frame): viền + nền vàng nhạt. Trùng CẢ video lẫn frame
+   (hai người chọn đúng một khoảnh khắc): viền + nền đỏ nhạt. Đổi từ viền đậm
+   + glow mạnh sang tông nhạt (2026-08-21, theo yêu cầu người dùng) — ĐỒNG BỘ
+   với `.team-dup-video`/`.team-dup-frame` ở lưới kết quả chính, xem đó cho
+   lý do (bản glow đậm trước đây "quá nhạt"/không phân biệt được hai mức, rồi
+   người dùng chọn tông pastel để phân biệt màu thay vì phân biệt độ đậm). */
+.team-strip-item .chain-frames .result-card.dup-video{border:2px solid var(--warning);box-shadow:inset 0 0 0 1px var(--warning)}
+.team-strip-item .chain-frames .result-card.dup-video .card-meta{background:#fff6e0}
+.team-strip-item .chain-frames .result-card.dup-frame{border:2px solid var(--danger);box-shadow:inset 0 0 0 1px var(--danger)}
+.team-strip-item .chain-frames .result-card.dup-frame .card-meta{background:#fdecec}
+/* Phán quyết DRES (2026-09-03, "sau khi nộp dres có thể xem được frame đó
+   đúng hay sai") — độ đặc trưng CAO HƠN `.result-card.verdict-*` gốc (khối
+   dưới, xem lý do ở đó) để THẮNG được trong ngữ cảnh team-strip, đúng khuôn
+   `.dup-video`/`.dup-frame` ở trên đã dùng. */
+.team-strip-item .chain-frames .result-card.verdict-correct{border:2px solid var(--success);box-shadow:inset 0 0 0 1px var(--success)}
+.team-strip-item .chain-frames .result-card.verdict-wrong{border:2px solid var(--danger);box-shadow:inset 0 0 0 1px var(--danger)}
+.team-strip-item .chain-frames .result-card.verdict-partial{border:2px solid var(--warning);box-shadow:inset 0 0 0 1px var(--warning)}
+.team-strip-item .chain-frames .result-card.verdict-pending{border:2px dashed var(--text-muted);box-shadow:inset 0 0 0 1px var(--text-muted)}
+.team-strip-item .card-meta{font-size:11px;padding:5px 8px}
+/* Pick ĐÃ NỘP (2026-09-03): giỏ không còn tự dọn sau khi nộp nên pick đã nộp
+   nằm ngay cạnh pick chưa nộp, nhìn y hệt nhau — không đánh dấu là nộp trùng.
+   Dùng box-shadow inset chứ không `border` như .dup-*: viền ở đây nằm trên
+   `.chain-row` (CẢ khối) chứ không trên `.result-card`, đổi border sẽ làm khối
+   nhích 2px so với các khối bên cạnh trong hàng ngang. Class tên
+   `pick-submitted` chứ không `submitted`: `.submitted` đã có nghĩa khác ở
+   ShotViewer (frame vừa bấm nộp trong phiên), trùng tên là dính style của nhau. */
+.team-strip-item.pick-submitted{box-shadow:inset 0 0 0 2px var(--success)}
+.submitted-tag{flex:none;color:var(--success);font:600 9px 'JetBrains Mono';white-space:nowrap}
+.team-chain-stage-empty{aspect-ratio:16/9;display:grid;place-items:center;
+ border:1px dashed var(--border);border-radius:6px;background:var(--surface-alt);
+ color:var(--text-muted);font:600 10px 'JetBrains Mono'}
+/* Nút × xoá CẢ khối trong header — cùng cỡ/pill với "Submit chain"
+ (.chain-row header .select-button), chỉ đổi màu sang --danger để phân biệt
+ hành động phá huỷ khỏi hành động nộp. */
+.team-strip-item header .team-remove-chain{background:var(--danger)}
+.team-strip-item header .team-remove-chain:hover{background:#b52a3a}
+/* QuickSubmitButton (.select-button.direct-submit) vốn thiết kế để NỔI TRÊN
+   MỘT ẢNH trong .result-card (nền tối trong suốt, nhãn chỉ hiện khi hover
+   .result-card cha) — ở đây nó nằm trong header (nền sáng var(--surface-alt),
+   không phải ảnh), nên phải ghi đè: nền đặc như mọi nút header khác, nhãn
+   LUÔN hiện (không có .result-card cha để bắt hover), và input answer Q&A
+   quay về dòng chảy bình thường thay vì định vị absolute đè lên ảnh không
+   tồn tại ở đây. Selector 3 lớp để thắng .select-button.direct-submit dù
+   thứ tự file thế nào. */
+.team-strip-item header .select-button.direct-submit{background:var(--accent)}
+.team-strip-item header .select-button.direct-submit:hover{background:var(--success)}
+/* Nhãn chữ "Submit" GIỮ ẨN (kế thừa mặc định .select-button.direct-submit b
+   {display:none}) — chỉ hiện icon máy bay, theo yêu cầu người dùng "bỏ chữ
+   submit chỉ hiện 1 cái icon máy bay", áp dụng luôn cho nút "Submit chain"
+   của TRAKE (JSX đã bỏ chữ, chỉ còn <RocketIcon/>) để hai loại card đồng bộ. */
+/* .chain-row-actions>button{flex:1} (feature.css, base) chỉ khớp <button> —
+   ô nhập answer Q&A là <input>, phần tử KHÔNG-button đầu tiên xuất hiện
+   trong .chain-row-actions, nên phải tự cho flex riêng kẻo nó tràn khổ hẹp
+   của header. */
+.team-strip-item header .quick-submit-answer{position:static;flex:1;min-width:0}
+
+.stage-tabs{display:flex;gap:6px;padding:8px 12px 0}.stage-tabs>button{height:28px;padding:0 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text-muted);font:600 8px 'JetBrains Mono'}.stage-tabs>button:hover{border-color:#aebed2}.stage-tabs>button.active{border-color:var(--accent);background:var(--accent);color:#fff}
+.modal-backdrop{position:fixed;z-index:80;inset:0;display:grid;place-items:center;padding:24px;background:rgba(18,24,38,.58);backdrop-filter:blur(5px)}
+.sketch-modal{width:min(1050px,96vw);max-height:94vh;overflow:auto;border:1px solid #d6e0eb;border-radius:17px;background:var(--surface);box-shadow:0 24px 70px rgba(18,24,38,.3)}
+.sketch-modal>header{display:flex;justify-content:space-between;gap:20px;padding:18px 20px;border-bottom:1px solid var(--border)}.sketch-modal header small{color:var(--accent);font-size:8px;font-weight:700;letter-spacing:.14em}.sketch-modal h2{margin:3px 0;font-size:19px}.sketch-modal header p{margin:0;color:var(--text-muted);font-size:10px}
+.sketch-toolbar{display:flex;align-items:center;gap:8px;padding:12px 18px;border-bottom:1px solid var(--border);background:var(--surface-alt)}.sketch-toolbar>span{margin-left:7px;color:var(--text-muted);font-size:9px}.sketch-toolbar>button:not(.tool-action){width:25px;height:25px;border:2px solid #fff;border-radius:7px;box-shadow:0 0 0 1px var(--border)}.sketch-toolbar>button.active{box-shadow:0 0 0 2px var(--accent)}.sketch-toolbar input{width:100px}.sketch-toolbar .tool-action{height:30px;margin-left:auto;padding:0 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text-muted);font-size:9px}.sketch-toolbar .tool-action+.tool-action{margin-left:0}
+.sketch-canvas-wrap{position:relative;margin:16px 18px 10px;overflow:hidden;border:1px solid var(--border);border-radius:12px;background:var(--surface-alt)}.sketch-canvas-wrap canvas{display:block;width:100%;height:auto;aspect-ratio:900/520;touch-action:none;cursor:crosshair}.sketch-canvas-wrap>span{position:absolute;left:12px;top:10px;padding:4px 7px;border-radius:6px;color:var(--text-muted);background:rgba(255,255,255,.85);font-size:8px;pointer-events:none}.sketch-advice{display:flex;align-items:flex-start;gap:9px;margin:0 18px 12px;padding:10px 12px;border-radius:10px;color:var(--text);background:var(--surface-alt)}.sketch-advice>svg{width:18px;flex:none;color:var(--accent)}.sketch-advice strong{font-size:9px}.sketch-advice p{margin:2px 0 0;color:#708096;font-size:8px}.sketch-modal>footer{display:flex;justify-content:flex-end;gap:8px;padding:13px 18px;border-top:1px solid var(--border)}.sketch-modal>footer button{height:38px;padding:0 15px;border:1px solid var(--border);border-radius:9px;background:var(--surface);color:var(--text-muted);font-size:10px;font-weight:600}.sketch-modal>footer .attach-sketch{display:flex;align-items:center;gap:7px;border:0;color:#fff;background:var(--accent)}.attach-sketch svg{width:16px;height:16px}
+@media(max-width:900px){.sketch-toolbar{flex-wrap:wrap}.sketch-toolbar .tool-action{margin-left:0}.modal-backdrop{padding:10px}}
+
+/* ── Bổ sung cho phần nối API thật ────────────────────────────────────── */
+/* result-image gốc là background-position trên sprite sheet; giờ là <img> thật */
+img.result-image{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:var(--surface-alt)}
+
+.card-meta{display:flex;justify-content:space-between;gap:8px;padding:6px 9px;
+ font-size:12px;color:#4a5a70;background:var(--surface);border-top:1px solid var(--border)}
+.card-meta b{color:var(--text);font-weight:600}
+/* Cảnh báo "đồng đội đã chọn" trên LƯỚI KẾT QUẢ (result-card, chain-row,
+   video-row header) — chỉ xuất hiện khi THẬT SỰ trùng (teamTaken/
+   teamTakenFrame tra từ giỏ 4 người còn lại, App.tsx). Trước đây chỉ biết
+   được khi mở popover giỏ ra xem, quá muộn để tránh chọn trùng ngay từ đầu.
+   HAI MỨC theo yêu cầu người dùng (2026-08-21, sau khi bản viền đỏ đậm đầu
+   tiên bị chê "không phân biệt được cùng video hay cùng cả frame"):
+   - `.team-dup-video` (vàng nhạt) — chỉ trùng VIDEO, frame khác nhau.
+   - `.team-dup-frame` (đỏ nhạt) — trùng CẢ video lẫn frame_idx, tức hai
+     người sắp chọn y hệt một khoảnh khắc. Nghiêm trọng hơn nên ưu tiên hiển
+     thị khi cả hai đều đúng (xem teamDupInfo — kiểm exact trước, video sau). */
+.result-card.team-dup-video{border:2px solid var(--warning);box-shadow:inset 0 0 0 1px var(--warning)}
+.result-card.team-dup-video .card-meta{background:#fff6e0}
+.result-card.team-dup-frame{border:2px solid var(--danger);box-shadow:inset 0 0 0 1px var(--danger)}
+.result-card.team-dup-frame .card-meta{background:#fbd6d6}
+.chain-row.team-dup-video{border:2px solid var(--warning)}
+.chain-row.team-dup-video>header{background:#fed262}
+.chain-row.team-dup-frame{border:2px solid var(--danger)}
+.chain-row.team-dup-frame>header{background:#f95757}
+
+/* Phán quyết DRES (CORRECT/WRONG/...) trên ĐÚNG frame đã nộp (2026-09-03,
+   yêu cầu người dùng "sau khi nộp dres có thể xem được frame đó đúng hay sai
+   ... để các thành viên khác không submit và không chọn nhầm nữa"). CHỈ tô
+   đúng frame_idx đã nộp, KHÔNG lan sang video/frame khác — KIS chấm theo
+   KHOẢNG THỜI GIAN nên một frame sai trong video không có nghĩa cả video sai
+   (đã chốt với người dùng, xem AGENTS.md §3.5). Khoá theo TASK đang active
+   trên DRES nên tự hết hiển thị khi BTC chuyển câu, không cần dọn tay.
+   Cùng khuôn `.team-dup-*` ngay trên: border cho lưới top-level, box-shadow
+   inset là kênh còn sống trong ngữ cảnh `.chain-frames .result-card{border:0}`
+   (chainCard nhiều giai đoạn) — team-strip có bản đặc trưng cao hơn riêng,
+   xem `.team-strip-item .chain-frames .result-card.verdict-*`. */
+.result-card.verdict-correct{border:2px solid var(--success);box-shadow:inset 0 0 0 1px var(--success)}
+.result-card.verdict-wrong{border:2px solid var(--danger);box-shadow:inset 0 0 0 1px var(--danger)}
+.result-card.verdict-partial{border:2px solid var(--warning);box-shadow:inset 0 0 0 1px var(--warning)}
+.result-card.verdict-pending{border:2px dashed var(--text-muted);box-shadow:inset 0 0 0 1px var(--text-muted)}
+/* Nhãn nổi góc dưới-trái ảnh — trên-trái là 🔍 zoom, trên-phải là ⚡/🚀/✏
+   (card-actions), dưới-trái là chỗ trống DUY NHẤT còn lại không đè nút nào. */
+.verdict-tag{position:absolute;left:7px;bottom:7px;z-index:1;padding:2px 7px;
+ border-radius:6px;color:#fff;background:rgba(18,24,38,.72);backdrop-filter:blur(4px);
+ font:600 9px 'JetBrains Mono';white-space:nowrap;pointer-events:none}
+.verdict-tag.verdict-correct{background:rgba(22,129,90,.88)}
+.verdict-tag.verdict-wrong{background:rgba(214,69,69,.88)}
+.verdict-tag.verdict-partial{background:rgba(184,118,13,.88)}
+.verdict-tag.verdict-pending{background:rgba(91,102,117,.88)}
+
+.query-actions{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:12px}
+.run-search{background:var(--accent);color:#fff;border:0;border-radius:9px;height:38px;
+ padding:0 20px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.run-search svg{width:16px;height:16px}
+.run-search:disabled{opacity:.55;cursor:default}
+.toggle-line{display:flex;align-items:center;gap:7px;font-size:13px;color:#3d4d63}
+.toggle-line svg{width:15px;height:15px;fill:#f2a03d}
+.toggle-line input[type=number]{width:58px}
+.toggle-line input[type=text],.toggle-line input:not([type]){width:90px}
+
+.stage-actions{display:flex;gap:8px;align-items:center}
+.stage-actions button{border:1px dashed #b9c8dc;background:var(--surface);border-radius:8px;
+ padding:7px 13px;cursor:pointer;font-size:13px}
+
+.error-panel{border-color:var(--border);background:#fdf3f3;color:var(--danger);padding:12px 14px}
+
+.basket-panel{margin-top:16px}
+.basket-popover .filter-panel-head strong{font-size:16px;text-transform:none;letter-spacing:0}
+
+.basket-trigger{position:fixed;top:18px;right:22px;z-index:45;width:52px;height:52px;
+ display:grid;place-items:center;border:1px solid var(--border);border-radius:50%;
+ background:var(--surface);box-shadow:0 10px 26px rgba(18,24,38,.18);cursor:pointer}
+.basket-trigger svg{width:22px;height:22px;color:var(--text)}
+.basket-trigger:hover{background:var(--surface-alt)}
+.basket-trigger.active{border-color:var(--accent);
+ box-shadow:0 0 0 3px rgba(var(--accent-rgb),.22),0 10px 26px rgba(18,24,38,.18)}
+.basket-badge{position:absolute;top:-4px;right:-4px;min-width:20px;height:20px;padding:0 5px;
+ display:grid;place-items:center;border-radius:10px;background:var(--danger);color:#fff;
+ font-size:10px;font-weight:700;box-shadow:0 2px 6px rgba(18,24,38,.35)}
+
+.basket-popover{position:fixed;top:78px;right:22px;z-index:44;width:min(380px,92vw);
+ max-height:78vh;overflow-y:auto;margin-top:0;box-shadow:0 22px 55px rgba(18,24,38,.24);
+ background:var(--surface)}
+.basket-empty{margin:4px 0 0;color:var(--text-muted);font-size:11px}
+.basket-close{width:25px;height:25px;border:0;border-radius:6px;background:var(--surface-alt);
+ color:var(--text-muted);font-size:15px;line-height:1}
+.basket-close:hover{background:#e2e9f2;color:var(--text)}
+
+.submit-dres-button{border:0;border-radius:8px;padding:8px 15px;font-size:13px;
+ font-weight:600;color:#fff;background:var(--accent);display:inline-flex;align-items:center;gap:6px}
+.submit-dres-button svg{width:14px;height:14px}
+.submit-dres-button:hover:not(:disabled){background:var(--accent)}
+.submit-dres-button:disabled{opacity:.5;cursor:not-allowed}
+
+.chain-row{border:1px solid #e0e8f2;border-radius:12px;background:var(--surface);overflow:hidden}
+.chain-row header{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:6px;
+ padding:8px 10px;background:var(--surface-alt);border-bottom:1px solid #e6edf6}
+.chain-row header b{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chain-row-actions{display:flex;flex-wrap:nowrap;gap:6px;flex:none}
+.chain-row-actions>button{flex:none;width:26px;height:26px;padding:0;justify-content:center}
+/* .select-button (index.css) mặc định position:absolute;top:10px;right:10px —
+   đúng cho vai trò gốc của nó (icon nổi trên góc một ảnh thumbnail), nhưng ở
+   đây nó bị TÁI SỬ DỤNG làm nút "⚡ Vào giỏ" dạng chữ trong một header flex.
+   Không override thì nó thoát khỏi flex, tự neo vào top-right của
+   .results-area (ancestor position:relative gần nhất) — TẤT CẢ hàng chuỗi
+   (có thể hàng trăm) cùng bị neo về ĐÚNG một điểm, đè lên đúng nút của hàng
+   #1, và nút "Vào giỏ" hiển thị/bấm được thực chất luôn là của hàng CUỐI
+   CÙNG trong DOM (vẽ sau cùng nên đè lên trên) — bấm vào hàng #1 tưởng thêm
+   chuỗi #1 vào giỏ nhưng thật ra thêm chuỗi cuối. Cùng cách xử lý với
+   `.picked-bar .select-button` — kéo nó về lại dòng chảy flex bình thường. */
+.chain-row header .select-button{position:static;width:26px;height:26px;
+ display:inline-flex;align-items:center;justify-content:center;padding:0;border:0;
+ border-radius:7px;background:var(--accent);color:#fff;font-size:11px;font-weight:600}
+.chain-row header .select-button:disabled{background:var(--accent);cursor:not-allowed}
+.chain-row header .select-button svg{width:12px;height:12px}
+/* Mặc định xếp DỌC: chainCard nhiều giai đoạn (TRAKE) đọc như một danh sách
+   theo thứ tự. Cuộn ngang là override riêng cho .video-row bên dưới. */
+.chain-frames{display:flex;flex-direction:column;gap:10px;padding:12px}
+.chain-frames .result-card{cursor:pointer;border:0;padding:0;background:none}
+
+/* Query đã viết lại — hiện gọn ngay dưới ô nhập */
+.rewrite-inline{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+ margin-top:7px;padding:7px 11px;border-radius:8px;
+ background:#eef4ff;border:1px solid var(--border);font-size:13px}
+.rewrite-arrow{color:var(--accent);font-weight:700}
+.rewrite-inline b{font-weight:600;color:var(--text);flex:1;min-width:180px}
+.rewrite-inline button{border:1px solid var(--border);background:var(--surface);border-radius:6px;
+ padding:3px 9px;font-size:12px;color:var(--accent);cursor:pointer;white-space:nowrap}
+.rewrite-variants{margin:5px 0 0;padding:0 0 0 26px;list-style:none;
+ font-size:12.5px;color:#5a6b82}
+.rewrite-variants li{padding:2px 0}
+.rewrite-variants li::before{content:'→ ';color:#9db4d6}
+
+/* Base .model-switch/.model-switch button style — dùng chung với
+   .stage-task-switch ("Nộp theo", ở thanh kết quả từ 2026-08-20). Retriever
+   picker đã bỏ 2026-08-12. */
+.model-switch{display:flex;align-items:center;gap:4px;padding:3px 4px 3px 8px;
+ border:1px solid var(--border);border-radius:9px;background:var(--surface-alt)}
+.model-switch button{height:26px;padding:0 10px;border:1px solid transparent;border-radius:7px;
+ background:transparent;color:var(--text-muted);font-size:12px;font-weight:600;cursor:pointer}
+.model-switch button:hover{color:var(--accent)}
+.model-switch button.active{border-color:var(--accent);background:var(--surface-alt);color:var(--accent)}
+/* Xoá sạch điều kiện tìm kiếm — cạnh nút Tìm kiếm nhưng không tranh màu với nó */
+.clear-all{height:38px;padding:0 14px;border:1px solid var(--border);border-radius:9px;
+ background:#fdf3f3;color:var(--danger);font-size:13px;font-weight:600;cursor:pointer}
+.clear-all:hover{border-color:var(--danger);background:#fbe8e8}
+
+/* Nộp thẳng cả chuỗi TRAKE, ngay trên hàng kết quả chain */
+.chain-row header .submit-dres-button{width:26px;height:26px;padding:0;justify-content:center}
+.chain-row header .submit-dres-button:disabled{opacity:.45}
+.chain-row header .submit-dres-button svg{width:12px;height:12px}
+
+/* Không dùng công tắc gạt nữa — đổi hẳn nền/chữ khi bật là đủ báo trạng
+   thái, đỡ một tầng UI thừa (nút này với công tắc bên trong nó vốn nói cùng
+   một điều hai lần). .group-toggle là <button> con trực tiếp của
+   .stage-tabs nên khi có class "active" nó CŨNG khớp
+   .stage-tabs>button.active (index.css dòng 11) — set trùng giá trị
+   background/color ở đây thay vì để hai rule tự đấu specificity, để không
+   phụ thuộc may rủi thứ tự file. */
+/* "Nộp theo" tự đổi theo task DRES (App.tsx, effect cạnh `dresTask`) — hint
+   này chỉ còn sống khi taskGroup DRES lạ, không suy ra được KIS/QA/TRAKE nên
+   không có gì để tự chuyển. Tô trung tính, không phải cảnh báo — không biết
+   là sai, chỉ là chưa biết. */
+.dres-task-hint{display:flex;align-items:center;height:28px;padding:0 9px;
+ border-radius:7px;font:600 10px 'JetBrains Mono';color:var(--text-muted);background:var(--surface-alt)}
+.group-toggle{display:flex;align-items:center;height:34px;padding:0 11px;
+ border:1px solid var(--border);border-radius:9px;background:var(--surface);color:var(--text-muted);
+ font-size:12px;font-weight:600;cursor:pointer}
+.group-toggle:hover{border-color:#aebed2}
+.group-toggle.active{border-color:var(--accent);background:var(--accent);color:#fff}
+
+
+/* Gom theo video: mỗi video một dòng, cuộn ngang trong dòng.
+   Dùng lại .chain-row/.chain-frames của TRAKE, chỉ trả lại nền thẻ vì
+   .chain-frames .result-card đã xoá viền cho nút của TRAKE. */
+.video-row .result-card{border:1px solid var(--border);border-radius:12px;
+ background:var(--surface);box-shadow:0 3px 9px rgba(31,50,75,.055)}
+/* flex-basis:220px chỉ đúng khi .chain-frames xếp NGANG (1 giai đoạn) — width.
+   Trong .video-matrix, .chain-frames bị lật sang xếp DỌC (feature.css dưới),
+   cùng flex-basis đó hoá thành CHIỀU CAO ép cứng 220px, kéo dài card rỗng bên
+   dưới ảnh dù nội dung thật thấp hơn nhiều. Chỉ áp width cho đúng trường hợp
+   xếp ngang bằng cách khoanh vào con TRỰC TIẾP của .video-row>.chain-frames —
+   .chain-frames trong .video-matrix nằm sâu hơn một cấp (.video-row>.video-matrix
+   >.chain-row>.chain-frames) nên không khớp selector này. */
+.video-row>.chain-frames>.result-card{flex:0 0 220px}
+/* Chỉ còn video_id, không còn "N frames · top X" (thừa — mỗi thumbnail bên
+   dưới đã tự có frame_idx·score riêng). Cỡ chữ/màu khớp .card-meta (12px,
+   text-muted) thay vì thừa hưởng cỡ mặc định của span (to, đậm, lệch hẳn
+   khỏi phần còn lại của giao diện). */
+.video-row header span{font:600 12px 'JetBrains Mono',monospace;color:var(--text-muted)}
+/* "Gom theo video" nhóm nhiều frame RỜI cùng video (không phải giai đoạn có
+   thứ tự) — .chain-frames mặc định giờ xếp dọc cho chainCard nhiều giai đoạn,
+   override lại thành cuộn ngang riêng cho .video-row. */
+.video-row .chain-frames{flex-direction:row;overflow-x:auto}
+
+/* Thanh cuộn ngang mảnh — track xám dày mặc định của trình duyệt nặng hơn hẳn
+   phần còn lại của giao diện restrained, đọc như chrome chưa thiết kế. Chỉ
+   hiện mảnh, cùng tông --border/--text-muted, không chiếm thêm không gian. */
+.video-row .chain-frames,.video-matrix{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+.video-row .chain-frames::-webkit-scrollbar,.video-matrix::-webkit-scrollbar{height:5px}
+.video-row .chain-frames::-webkit-scrollbar-track,.video-matrix::-webkit-scrollbar-track{background:transparent}
+.video-row .chain-frames::-webkit-scrollbar-thumb,.video-matrix::-webkit-scrollbar-thumb{background:var(--border);border-radius:5px}
+.video-row .chain-frames::-webkit-scrollbar-thumb:hover,.video-matrix::-webkit-scrollbar-thumb:hover{background:var(--text-muted)}
+
+.video-group-list{display:flex;flex-direction:column;gap:16px}
+
+/* Phóng to một frame trong trang soi: bấm lại vào frame đang chọn */
+.zoom-backdrop{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:24px;
+ background:rgba(18,24,38,.78);backdrop-filter:blur(3px)}
+.zoom-sheet{max-width:min(1500px,95vw);max-height:90vh;margin:0;display:flex;flex-direction:row;gap:0;
+ border-radius:14px;overflow:hidden;background:var(--text);box-shadow:0 24px 70px rgba(8,18,32,.5)}
+.zoom-main{flex:0 1 auto;min-width:0;display:flex;flex-direction:column;gap:0}
+.zoom-main img{display:block;max-width:100%;max-height:78vh;object-fit:contain;background:var(--text)}
+.zoom-actions{display:flex;align-items:center;gap:12px;padding:11px 14px;background:var(--text)}
+.zoom-actions .quick-submit,.zoom-actions .direct-submit{position:static}
+
+/* ⚡ Chọn + 🚀 Nộp cùng một hàng ở góc trên-phải (.card-actions), thay vì hai
+   góc riêng — .select-button mặc định position:absolute (index.css) nên bọc
+   trong flex row rồi kéo cả hai về static, giống cách .chain-row header đã
+   làm với .select-button. Thu nhỏ cả hai nút (theo yêu cầu người dùng). */
+.card-actions{position:absolute;top:7px;right:7px;z-index:1;display:flex;gap:4px}
+.card-actions .select-button{position:static}
+.card-actions .select-button.quick-submit{min-width:26px;padding:0 6px}
+.card-actions .select-button.quick-submit svg{width:13px;height:13px}
+/* Trước đây tô cam đặc thường trực (#E65100) — màu thứ 7 ngoài bộ token, và
+   luôn nổi ngang hàng ⚡ Chọn dù chưa hề tương tác. Giờ nghỉ ở đúng lớp kính
+   mờ trung tính như mọi .select-button khác (kế thừa từ base), chỉ đổ
+   --success khi hover — "nộp" đọc như một xác nhận tích cực, và giờ hai nút
+   chỉ khác nhau lúc người dùng thật sự chạm vào, không phải lúc nghỉ. */
+.select-button.direct-submit{width:auto;min-width:26px;padding:0 6px;
+ display:flex;gap:4px;transition:.15s}
+.select-button.direct-submit:hover{background:var(--success)}
+.select-button.direct-submit svg{width:13px;height:13px;flex:none}
+.select-button.direct-submit b{display:none;color:#fff;font-size:8px;white-space:nowrap}
+.result-card:hover .select-button.direct-submit b{display:block}
+.quick-submit-answer{position:absolute;left:7px;right:7px;bottom:7px;z-index:2;
+ font:600 11px 'JetBrains Mono',monospace;padding:5px 7px;border-radius:7px;
+ border:1px solid var(--success);outline:none;background:var(--surface);color:var(--text)}
+.zoom-actions .quick-submit-answer{position:static;flex:1;min-width:0}
+.zoom-asr{flex:0 0 340px;overflow-y:auto;padding:16px;border-left:1px solid rgba(255,255,255,.15);
+ background:var(--text);color:var(--surface-alt);font-size:16px;line-height:1.6}
+.zoom-text-block+.zoom-text-block{margin-top:18px;padding-top:18px;border-top:1px solid rgba(255,255,255,.15)}
+.zoom-text-block h4{margin:0 0 6px;color:var(--accent);font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+.zoom-asr p{margin:0;white-space:pre-wrap}
+.zoom-asr em{color:var(--accent);font-style:normal;font-size:12px}
+.zoom-asr mark{background:none;color:#ff6b6b;font-weight:700}
+@media(max-width:900px){.zoom-sheet{flex-direction:column;max-height:94vh}.zoom-asr{flex:0 0 auto;max-height:30vh;border-left:0;border-top:1px solid rgba(255,255,255,.15)}}
+.zoom-close{height:32px;padding:0 12px;border:1px solid var(--text);border-radius:8px;
+ background:transparent;color:var(--accent);font-size:12px;cursor:pointer}
+.zoom-close:hover{border-color:var(--accent);color:#fff}
+
+.stage-tabs>button{font-size:11px}
+.stage-tabs>button em{margin-left:5px;padding:0 5px;border-radius:5px;background:#eef2f7;
+ color:#5c6d84;font-style:normal;font-size:10px}
+.stage-tabs>button.active em{background:rgba(255,255,255,.25);color:#fff}
+/* Nút đầu tiên "<N> kết quả / <total>" luôn mang class "active" (không phải
+   toggle thật, chỉ để dùng chung style .stage-tabs>button) nhưng KHÔNG phải
+   hành động — nó là thông tin. Tô đặc --accent y hệt tab đang chọn khiến mắt
+   không phân biệt được đâu là trạng thái đang xem (KIS/Q&A/TRAKE) đâu là số
+   liệu. Hạ về chữ thường, không viền/không nền, để --accent chỉ còn đúng một
+   nghĩa trên hàng này: tab đang active. */
+.stage-tabs>button:first-child.active{border-color:transparent;background:transparent;
+ color:var(--text-muted);cursor:default;padding-left:2px;font-weight:500}
+.stage-tabs>button:first-child.active:hover{border-color:transparent}
+/* Chỉ căn phải — KHÔNG đặt color/font-weight ở đây. Từng có
+   color:var(--text-muted);font-weight:500 sót lại từ luồng phễu TRAKE đã xoá (xem
+   AGENTS.md §7); ở mode chain, nút đếm '<N> chuỗi / total' vừa là
+   .active vừa là :last-child (chỉ có đúng một nút) — hai rule cùng
+   specificity (0,2,1), rule NÀY nằm sau trong file nên thắng, âm thầm đè
+   color:#fff của .active thành xám mờ dù nhìn qua tưởng cùng kiểu với pill
+   '<N> frame / total' bên mode simi (khi đó nút đếm không phải last-child
+   vì còn group-toggle đứng sau nó). */
+.stage-tabs>button:last-child{margin-left:auto}
+
+/* Q&A: answer gõ tay + nút xin gợi ý từ Gemini */
+.answer-row input{flex:1 1 120px;min-width:0;height:30px;padding:0 9px;border:1px solid var(--border);
+ border-radius:7px;background:var(--surface);color:var(--text);font-size:12px}
+.answer-row input:focus{outline:0;border-color:var(--warning);box-shadow:0 0 0 2px rgba(200,161,58,.15)}
+
+/* Xem cả đoạn video quanh khoảnh khắc */
+.zoom-sheet video{display:block;max-width:100%;max-height:80vh;background:var(--text)}
+
+/* ── Khối nhập truy vấn: không khung bao, mỗi dòng tự mang filter ─────── */
+.query-row{padding:8px 0;border-bottom:1px solid #e8edf3}
+.query-row:last-of-type{border-bottom:0}
+.row-head{display:flex;align-items:center;gap:8px;margin-bottom:5px}
+.row-head i{width:20px;height:20px;display:grid;place-items:center;border-radius:6px;
+ background:#eef2f7;color:#67798f;font:600 10px 'JetBrains Mono',monospace;font-style:normal}
+.row-head strong{font-size:11px;color:#42536b}
+.row-remove{margin-left:auto;width:22px;height:22px;border:1px solid var(--border);border-radius:6px;
+ background:var(--surface);color:var(--danger);font-size:14px;line-height:1;cursor:pointer}
+.row-remove:hover{border-color:#d97b83;background:#fff5f5}
+.rewrite-btn{flex:0 0 auto;height:26px;padding:0 9px;border:1px solid var(--border);border-radius:7px;
+ background:var(--surface-alt);cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.rewrite-btn svg{width:14px;height:14px}
+.rewrite-btn{color:#5f708a}
+.rewrite-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent);background:var(--surface-alt)}
+.rewrite-btn:disabled{opacity:.4;cursor:not-allowed}
+
+/* Một icon mic DÙNG CHUNG cho cả sidebar (thay cho mic riêng ở từng ô Query/
+   OCR/ASR trước đây) — dải mảnh trên đầu .query-area, bấm là thu vào đúng ô
+   đang focus (toggleFocusedMic trong App.tsx). */
+.mic-strip{display:flex;align-items:center;gap:8px;height:32px;margin-bottom:10px;
+ padding:0 4px 10px;border-bottom:1px solid var(--border);color:var(--text-muted);font-size:11px}
+.mic-strip-btn{flex:0 0 auto;width:26px;height:26px;display:grid;place-items:center;
+ border:1px solid var(--border);border-radius:7px;background:var(--surface-alt);
+ color:#5f708a;cursor:pointer}
+.mic-strip-btn svg{width:14px;height:14px}
+.mic-strip-btn:hover{border-color:var(--accent);color:var(--accent)}
+.mic-strip-btn.recording{border-color:#d97b83;background:#fff5f5;color:var(--danger);
+ animation:voice-pulse 1.1s ease-in-out infinite}
+@keyframes voice-pulse{50%{border-color:var(--danger);background:#ffe9e9}}
+/* Ô đang được mic chung thu vào — viền sáng lên để không phải đọc chữ trạng
+   thái mới biết đích đang là ô nào. */
+.field-input-shell.mic-active,.filter-line.mic-active .filter-textarea{
+ border-color:var(--danger);box-shadow:0 0 0 2px rgba(216,73,78,.13)}
+
+/* "+" gọn thêm câu — icon-only, ngồi cạnh ✨ trên dòng cuối, không còn chiếm
+   một khối riêng bên dưới (theo yêu cầu người dùng). */
+.add-hint-icon{flex:0 0 auto;width:26px;height:26px;display:grid;place-items:center;
+ padding:0;border:1px dashed var(--border);border-radius:7px;background:transparent;
+ color:var(--text-muted);font-size:15px;line-height:1;cursor:pointer}
+.add-hint-icon:hover{border-color:var(--accent);border-style:solid;color:var(--accent);background:var(--surface-alt)}
+
+.variant-picker{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin-top:6px}
+.variant-picker button{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+ height:26px;padding:0 9px;border:1px solid var(--border);border-radius:13px;background:var(--surface-alt);
+ color:var(--accent);font-size:11px;cursor:pointer}
+.variant-picker button:hover{border-color:var(--accent)}
+.variant-picker button.active{border-color:var(--accent);background:var(--accent);color:#fff}
+.variant-picker small{color:var(--text-muted);font-size:10px}
+
+.filter-textarea{width:100%;min-height:28px;max-height:120px;margin-top:6px;padding:6px 9px;
+ border:1px solid var(--border);border-radius:7px;background:var(--surface-alt);font-size:11px;
+ resize:none;overflow-x:hidden;overflow-y:auto;font-family:inherit;line-height:1.4}
+.filter-textarea:focus{outline:0;border-color:var(--accent);background:var(--surface)}
+
+/* Ô lọc + nút 🎤. margin-top dời từ .filter-textarea lên wrapper, nếu không
+   khoảng cách giữa hai hàng bị tính hai lần. align-items:start để nút bám mép
+   trên khi textarea tự cao lên theo nội dung. */
+.filter-line{display:grid;grid-template-columns:1fr auto;align-items:start;gap:6px;margin-top:6px}
+.filter-line>.filter-textarea{margin-top:0}
+
+/* Object và Video ở cuối, chia nửa một hàng */
+.row-filters-half{display:flex;gap:6px;margin-top:6px}
+.row-filters-half>.object-field{flex:1;min-width:0;margin-top:0}
+
+
+/* Nút phóng to trên mọi ảnh ở trang soi (cả mức keyframes lẫn neighbors) —
+   một lần bấm, không cần chọn trước. Đặt bên trái để không đè lên nút vào
+   giỏ (.select-button) vốn nằm bên phải. */
+.zoom-btn{position:absolute;top:7px;left:7px;z-index:1;width:26px;height:26px;
+ display:grid;place-items:center;padding:0;border:1px solid rgba(255,255,255,.8);
+ border-radius:8px;color:#fff;background:rgba(18,24,38,.56);backdrop-filter:blur(5px);
+ cursor:pointer}
+.zoom-btn svg{width:14px;height:14px}
+.zoom-btn:hover{background:var(--accent)}
+
+/* 🔍 và ⚡ chỉ hiện khi rê chuột (hoặc focus bàn phím) vào card — đỡ rối mắt
+   lúc lướt lưới kết quả. Scope vào `.result-card` chứ không phải bare
+   `.zoom-btn`/`.select-button`: hai class này còn dùng lại ở figcaption của
+   ZoomView (`.zoom-sheet`, xem `ZoomView` trong App.tsx) — nơi đó KHÔNG có
+   card bao quanh để hover, ẩn mặc định ở đó là mất nút vĩnh viễn.
+   `:focus-within` giữ cho điều hướng bàn phím (Tab/mũi tên) vẫn thấy nút —
+   thiếu nó thì chỉ chuột mới bấm được, gõ phím xem như nút vô hình.
+   `.selected`/`.submitted`/`.active-result` luôn hiện — đó là card đã hoặc
+   đang được chọn, ẩn nút đi thì mất luôn dấu hiệu "bấm lại để đổi". */
+.result-card .zoom-btn,.result-card .select-button{opacity:0;transition:opacity .12s}
+.result-card:hover .zoom-btn,.result-card:hover .select-button,
+.result-card:focus-within .zoom-btn,.result-card:focus-within .select-button,
+.result-card.selected .select-button,.result-card.submitted .select-button{opacity:1}
+
+/* Trang soi frame: video CHỈ hiện khi bấm "🎬 Xem video" — mặc định lưới
+   keyframe chiếm trọn chiều ngang (.no-video), không chừa cột trống cho video */
+.shot-body{display:grid;grid-template-columns:minmax(300px,34%) minmax(0,1fr);gap:12px;
+ align-items:start;padding:12px}
+.shot-body.no-video{grid-template-columns:minmax(0,1fr)}
+/* Lưới LUÔN cuộn theo cả trang, kể cả khi có video (video đã `position:sticky`
+   nên vẫn nằm trong tầm mắt). Trước đây nó là vùng cuộn riêng `max-height:70vh`
+   khi có video: bật/tắt video là đổi hẳn kiểu cuộn, trang co lại và trình duyệt
+   kéo về đầu — mất chỗ đang xem. Một kiểu cuộn duy nhất thì không có gì để mất,
+   và vị trí luôn là `window.scrollY`, thứ duy nhất khôi phục lại được. */
+.shot-body .shot-result-grid{padding:0}
+.shot-result-col{min-width:0}
+/* .shot-page-head là sticky cao ~76px: scrollIntoView không biết điều đó nên
+   ô cuộn tới bằng phím mũi tên chui gọn xuống dưới header. */
+.shot-frame{scroll-margin-top:88px;scroll-margin-bottom:16px}
+.shot-video{position:sticky;top:12px;display:flex;flex-direction:column;gap:6px}
+.shot-video video{width:100%;border-radius:11px;background:var(--text)}
+.shot-video small{color:var(--text-muted);font:500 11px 'JetBrains Mono',monospace}
+@media(max-width:1100px){.shot-body{grid-template-columns:1fr}.shot-video{position:static}}
+
+/* Gom theo video đứng ở góc phải thanh kết quả */
+.stage-tabs .group-toggle{margin-left:auto;height:28px;font-size:11px}
+
+/* .basket-trigger nổi cố định (top:18/right:22, rộng 52px) đè lên góc phải
+   .stage-tabs — nút cuối cùng (group-toggle ở simi, nút đếm '0 chuỗi/N' ở
+   chain vì lúc đó nó vừa là first vừa là last-child) bị margin-left:auto đẩy
+   sát mép nên chữ chui thẳng dưới hình tròn giỏ hàng. Chừa chỗ ở CONTAINER
+   (không phải chừa ở từng nút) để chữ luôn đứng trước hình tròn — viền/nền
+   bo tròn của nút vẫn được phép lấn vào vùng đó, chỉ chữ là không được cắt.
+   Selector 2 lớp để thắng .stage-tabs>button:last-child dù thứ tự file nào. */
+.results-area .stage-tabs{padding-right:64px}
+
+/* Object: ô tìm + dropdown lọc dần, giống autocomplete của Google */
+.object-field{position:relative;margin-top:6px}
+/* Ô Video là <input> tĩnh (ObjectPicker), còn OCR/ASR là <textarea> tự giãn
+   cao theo JS (AutoGrowTextarea: height = scrollHeight + border, luôn ra số
+   lẻ px chứ không tròn 28px). Trước đây input cố định height:28px;padding:0
+   9px — khác hẳn khuôn hộp min-height:28px;padding:6px 9px của textarea, nên
+   dù cùng "28px" trên giấy vẫn LỆCH vài px khi hiển thị thật, mắt tinh nhận
+   ra "không đều". Cho input khuôn hộp giống hệt (min-height + padding dọc
+   6px) thay vì đặt height cứng — hai bên tự ra cùng chiều cao thật vì cùng
+   font-size/border/box-sizing, không cần đoán số. */
+.object-field>input{width:100%;min-height:28px;padding:6px 9px;border:1px solid var(--border);
+ border-radius:7px;background:var(--surface-alt);font-size:11px}
+.object-field>input:focus{outline:0;border-color:var(--accent);background:var(--surface)}
+.object-chips{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:5px}
+.object-chips span{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 4px 0 9px;
+ border:1px solid var(--accent);border-radius:11px;background:#e9f8f2;color:var(--accent);
+ font-size:10px;font-weight:600}
+.object-chips button{width:15px;height:15px;display:grid;place-items:center;border:0;
+ border-radius:50%;background:rgba(22,128,94,.14);color:var(--accent);font-size:11px;line-height:1;
+ cursor:pointer}
+.object-chips button:hover{background:var(--accent);color:#fff}
+/* Nổi lên trên, không đẩy cao cả panel */
+.object-dropdown{position:absolute;z-index:25;left:0;right:0;top:calc(100% + 3px);
+ max-height:190px;overflow-y:auto;margin:0;padding:4px;list-style:none;
+ border:1px solid var(--border);border-radius:9px;background:var(--surface);
+ box-shadow:0 12px 30px rgba(18,24,38,.16)}
+.object-dropdown li{margin:0}
+.object-dropdown button{width:100%;padding:6px 9px;border:0;border-radius:6px;background:none;
+ color:#42536b;text-align:left;font-size:11px;cursor:pointer}
+.object-dropdown button.on{background:var(--surface-alt);color:var(--accent);font-weight:600}
+
+/* "Nộp theo" chuyển ra thanh kết quả (.stage-tabs), cùng hàng với "N kết
+   quả/M" (2026-08-20, đảo quyết định 2026-08-11 — lúc đó đặt trong giỏ để
+   tránh gợi ý sai rằng nó đổi kết quả tìm; giờ theo yêu cầu người dùng đặt
+   cạnh số kết quả cho tiện, giỏ chỉ còn hiện ĐỌC hình dạng đáp án). Không
+   stretch full-width như trước — nằm ngang trong .stage-tabs, không phải
+   trong panel giỏ hẹp dọc. */
+.stage-task-switch{padding:3px 4px}
+.stage-task-switch button{height:22px;padding:0 9px;font-size:10px}
+
+/* padding-right cho icon giỏ 🛒 đặt thẳng trong .shot-page-head ở index.css
+   (không phải ở đây) — feature.css được @import Ở ĐẦU index.css, nên rule
+   cùng độ ưu tiên viết ở ĐÂY luôn thua rule index.css viết sau nó, kể cả khi
+   file này nằm dưới trong cây thư mục. Từng có `.shot-page-head{padding-
+   right:112px}` ở đây tưởng đã sửa nhưng chưa bao giờ có tác dụng ở màn
+   rộng, chỉ ăn ở đúng breakpoint ≤620px vì đó là nơi duy nhất tôi lỡ thêm
+   padding-right thẳng vào rule index.css. */
+.shot-head-actions{flex-wrap:wrap;justify-content:flex-end;row-gap:6px}
+
+/* ── Gợi ý: ô câu thứ 2 trở đi của cùng một giai đoạn ─────────────────────
+   KHÔNG thụt lề, không nhãn bên trái: ô gợi ý rộng đúng bằng ô Query (theo yêu
+   cầu người dùng 2026-08-12). Phân biệt bằng placeholder + nút ✕ của riêng nó,
+   và backend vốn chấm điểm mọi câu bình đẳng nên UI không nên gợi ý điều ngược
+   lại bằng thứ bậc thị giác. */
+.query-line + .query-line{margin-top:6px}
+/* .field-input-shell mặc định 3 cột (textarea, ✨, [+]) từ khi bỏ mic riêng
+   (mic giờ dùng chung một icon ở .mic-strip, xem index.css/App.tsx) — dòng
+   giữa (không phải cuối, không phải hint) chỉ cần 2 cột (textarea, ✨) và tự
+   vừa trong khuôn 3 cột đã khai báo. Chỉ dòng CUỐI mà ĐỒNG THỜI cũng là một
+   dòng gợi ý (có cả nút xoá lẫn nút "+") mới cần bung thêm cột thứ 4. */
+.field-input-shell:has(.hint-remove):has(.add-hint-icon){grid-template-columns:1fr auto auto auto}
+/* Ô "Câu hỏi" của Q&A: KHÔNG có ✨ (câu hỏi giữ nguyên tiếng Việt cho prompt
+   ANSWER_QUESTION), nên template 3 cột để thừa một cột + một gap 7px. Bám vào
+   .rewrite-btn thay vì thêm class mới: nó là thứ phân biệt thật giữa ô có
+   rewrite và ô không, nên quy tắc tự đúng cho mọi ô thêm sau. */
+.field-input-shell:not(:has(.rewrite-btn)){grid-template-columns:1fr auto}
+.hint-remove{flex:0 0 auto;width:22px;height:22px;padding:0;border:0;border-radius:6px;
+ background:var(--surface-alt);color:var(--text-muted);font-size:15px;line-height:1}
+.hint-remove:hover{background:#ffe6e6;color:var(--danger)}
+
+/* ── Gom theo video khi chuỗi có NHIỀU giai đoạn ──────────────────────────
+   Các chuỗi của cùng một video xếp NGANG, mỗi chuỗi là một cột frame dọc
+   (chainCard nguyên si). Vì align_video loại video thiếu dù một giai đoạn nên
+   mọi chuỗi ở đây có đúng N frame và các cột tự thẳng hàng theo giai đoạn —
+   quét ngang một hàng = so mọi ứng viên của cùng giai đoạn đó. */
+.video-matrix{display:flex;gap:10px;padding:12px;overflow-x:auto;align-items:flex-start}
+.video-row .video-matrix .chain-row{flex:0 0 232px;border:1px solid var(--border)}
+/* .video-row .chain-frames bị ép flex-direction:row cho lưới 1 giai đoạn;
+   trong ma trận thì phải trả lại chiều DỌC, và không cuộn riêng từng cột. */
+.video-row .video-matrix .chain-frames{flex-direction:column;overflow-x:visible}
+
+/* ── Nộp bài vòng sơ tuyển (CSV/zip) ──────────────────────────────────────
+   Panel dùng lại .basket-popover nên vị trí/khung giống hệt giỏ DRES cũ.
+   Gỡ tính năng: xoá khối CSS này + Round1Panel.tsx (xem spec 2026-08-20). */
+/* Công tắc bật/tắt chế độ Sơ tuyển — ĐỘC LẬP với icon 🛒 (2026-08-21, giỏ
+   hàng DRES đã bỏ). Trước đây đây là .basket-mode, 2 nút tab BÊN TRONG
+   popover 🛒 (bấm 🛒 mới thấy) — giờ icon 🛒 chỉ hiện SAU KHI bật chế độ này
+   (không còn gì để mở nếu chưa bật), nên công tắc phải luôn hiện, tách hẳn
+   ra ngoài. */
+.round1-toggle{position:fixed;top:82px;right:22px;z-index:46;height:34px;padding:0 14px;
+ border:1px solid var(--border);border-radius:10px;background:var(--surface);color:var(--text-muted);
+ font-size:11px;font-weight:600;cursor:pointer;box-shadow:0 8px 20px rgba(18,24,38,.16)}
+.round1-toggle:hover{border-color:#aebed2}
+.round1-toggle.active{border-color:var(--accent);background:var(--accent);color:#fff}
+/* Panel dựng cao hơn + rộng hơn, và CHỈ danh sách dòng được cuộn — nút
+   "Xuất CSV"/"Xoá danh sách" phải luôn nhìn thấy (2026-08-20, theo yêu cầu
+   người dùng). Trước đó CẢ panel là một vùng cuộn (`.basket-popover` có
+   `overflow-y:auto`) nên thêm vài chục dòng là footer trôi khỏi tầm nhìn,
+   phải kéo thanh trượt xuống đáy mới nộp được. `overflow:hidden` ở đây tắt
+   vùng cuộn ngoài, `flex:1;min-height:0` cho `.round1-list` biến nó thành
+   vùng cuộn DUY NHẤT — thiếu `min-height:0` thì flex item không co lại được
+   và footer vẫn bị đẩy ra ngoài. */
+.round1-panel{top:96px;width:min(640px,96vw);max-height:calc(100vh - 118px);
+ display:flex;flex-direction:column;overflow:hidden}
+.round1-panel .round1-list{flex:1;min-height:0;max-height:none}
+.round1-panel .round1-actions{flex:none}
+.round1-meta{display:flex;gap:6px}
+.round1-meta input{flex:1;min-width:0;border:1px solid var(--border);border-radius:7px;
+ padding:6px 9px;font-size:12px}
+/* Task chỉ HIỆN, không chọn — ô select đã bỏ 2026-08-20, nơi đổi task duy
+   nhất là "Nộp theo" ở thanh kết quả (App.tsx::changeTask). */
+.round1-task{flex:none;display:grid;place-items:center;padding:0 10px;
+ border:1px solid var(--border);border-radius:7px;background:var(--surface-alt);color:var(--accent);
+ font:600 11px 'JetBrains Mono',monospace}
+.round1-warn{margin:8px 0 0;padding:7px 9px;border:1px solid var(--warning);border-radius:8px;
+ background:#fff6e6;color:var(--warning);font-size:10px;line-height:1.5}
+.round1-hint{margin:9px 0 0;font-size:10px;color:var(--text-muted)}
+.round1-hint b{color:var(--text);font-size:12px}
+
+/* Danh sách DỌC, mỗi dòng một hàng: số thứ tự — ảnh — thông tin — nút.
+   Số thứ tự để RIÊNG một cột bên trái (không phải badge nấp trên ảnh) vì nó
+   CHÍNH LÀ thứ tự dòng trong file CSV — thứ phải kiểm trước khi nộp. */
+.round1-fill{width:100%;margin-top:8px;border:1px dashed #64B5F6;border-radius:8px;
+ background:#F5FAFF;color:var(--text);padding:8px 10px;font-size:11px;font-weight:700;
+ cursor:pointer}
+.round1-fill:hover:not(:disabled){background:var(--surface-alt);border-style:solid}
+.round1-fill:disabled{opacity:.45;cursor:default}
+.round1-list{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;
+ gap:7px;max-height:52vh;overflow-y:auto}
+.round1-item{display:grid;grid-template-columns:auto auto 1fr auto;gap:9px;align-items:center;
+ border:1px solid var(--border);border-radius:9px;padding:7px 9px;background:var(--surface)}
+.round1-rank{min-width:26px;height:26px;padding:0 6px;display:grid;place-items:center;
+ border-radius:13px;background:var(--text);color:#fff;font-size:13px;font-weight:700}
+.round1-thumbs{display:flex;gap:4px}
+.round1-thumb{position:relative;padding:0;border:0;background:none;cursor:pointer;
+ border-radius:6px;overflow:hidden;line-height:0}
+.round1-thumb img{width:64px;height:36px;object-fit:cover;display:block}
+.round1-stage{position:absolute;left:0;bottom:0;padding:0 3px;border-radius:0 4px 0 0;
+ background:rgba(18,24,38,.85);color:#fff;font-size:8px;font-weight:700;line-height:1.5}
+.round1-info{min-width:0;display:flex;flex-direction:column;gap:2px}
+.round1-info b{font-size:11px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.round1-info span{font-size:10px;color:var(--text-muted)}
+/* Ô answer + nút ⤵ lan sang cùng video đứng chung một hàng — gõ xong là lan
+   ngay tại chỗ, không phải rê chuột đi đâu (xem Round1Panel.tsx::spread). */
+.round1-answer-row{display:flex;align-items:center;gap:4px;margin-top:2px}
+.round1-answer{flex:1;min-width:0;border:1px solid var(--border);border-radius:6px;
+ padding:3px 6px;font-size:11px}
+.round1-spread{flex:none;width:20px;height:20px;padding:0;border:1px solid var(--border);
+ border-radius:5px;background:var(--surface);color:var(--text-muted);font-size:11px;line-height:1;cursor:pointer}
+.round1-spread:hover{border-color:var(--accent);background:var(--surface-alt);color:var(--text)}
+/* Nút điền hàng loạt là hành động trên ANSWER, không phải thêm dòng như
+   .round1-fill gốc — tách màu để không bấm nhầm hai cái cạnh nhau. */
+.round1-fill-answers{margin-top:6px;border-color:var(--warning);color:var(--warning)}
+.round1-fill-answers:hover:not(:disabled){background:#fff6e6}
+.round1-item-actions{display:flex;flex-direction:column;gap:2px}
+.round1-item-actions button{border:0;background:none;color:var(--text-muted);cursor:pointer;
+ width:20px;height:16px;padding:0;font-size:12px;line-height:1;border-radius:4px}
+.round1-item-actions button:hover:not(:disabled){background:var(--surface-alt);color:var(--text)}
+.round1-item-actions button:disabled{opacity:.25;cursor:default}
+.round1-actions{display:flex;gap:8px;margin-top:13px}
+/* Base `.export-link` từng nằm ở đầu file, dùng chung với footer giỏ DRES —
+   footer đó bỏ 2026-08-20 và style bị xoá theo, làm nút "Xuất CSV" của panel
+   sơ tuyển mất hẳn nền xanh. Giờ style sống ở ĐÂY, nơi duy nhất còn dùng nó. */
+.export-link{background:#f0f9f5;color:var(--success);border:1px solid var(--border);text-decoration:none;border-radius:8px;
+ padding:8px 15px;font-size:13px;font-weight:600;display:inline-flex;
+ align-items:center;justify-content:center}
+.export-link:hover{border-color:var(--success);background:#e3f4ec}
+.round1-actions .export-link{flex:1;font-size:11px;padding:8px 10px}
+.round1-clear{border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text-muted);
+ padding:8px 12px;font-size:11px;font-weight:600;cursor:pointer}
+.round1-clear:hover:not(:disabled){border-color:var(--danger);color:var(--danger)}
+.round1-clear:disabled{opacity:.4;cursor:default}
+
+/* Nút "Tải thêm N frame" ở chân lưới mức 'neighbors' — chỉ nới `afterCount`
+   (tải chủ yếu về SAU center), không đổi center/step. */
+.load-more-frames{display:block;width:100%;margin-top:12px;padding:10px;
+ border:1px dashed var(--border);border-radius:9px;background:var(--surface);color:var(--accent);
+ font-size:12px;font-weight:600;cursor:pointer}
+.load-more-frames:hover{border-style:solid;background:var(--surface-alt)}
