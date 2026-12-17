@@ -9,7 +9,6 @@ from typing import List
 
 import yaml
 
-# Gốc repo Ai_challange_2026 — dùng để giải các đường dẫn tương đối bên dưới.
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,38 +45,50 @@ MONGO_URI = _env("MONGO_URI", "mongodb://root:rootpass@localhost:27018/?authSour
 MONGO_DB = _env("MONGO_DB", "videoindex")
 ELASTIC_URI = _env("ELASTICSEARCH_URI", "http://localhost:19201")
 ELASTIC_INDEX = _env("ELASTICSEARCH_INDEX", "frame_text")
+
+# BM25P-NC (He et al. 2011), full frame-corpus snapshot. k1/k3 are paper
+# defaults; b/alpha/window are AIC starting values, not fitted paper results.
+ASR_CORPUS_PATH = Path(_env("ASR_CORPUS_PATH", str(BACKEND_ROOT / "data" / "asr_corpus.sqlite")))
+BM25P_K1 = float(_env("BM25P_K1", "1.2"))
+BM25P_K3 = float(_env("BM25P_K3", "1000"))
+BM25P_B1 = float(_env("BM25P_B1", "0.75"))
+BM25P_B2 = float(_env("BM25P_B2", "0.75"))
+BM25P_ALPHA1 = float(_env("BM25P_ALPHA1", "1"))
+BM25P_ALPHA2 = float(_env("BM25P_ALPHA2", "1"))
+BM25P_WINDOW = int(_env("BM25P_WINDOW", "8"))
 MILVUS_URI = _env("MILVUS_URI", "http://localhost:19531")
 
 # DB riêng của backend cho giỏ đáp án — tách khỏi videoindex để không lẫn dữ liệu ingest.
 BASKET_DB = _env("BASKET_DB", "aic_backend")
 
 # ── Dữ liệu trên đĩa ─────────────────────────────────────────────────────
-# image_path trong Mongo là đường dẫn TƯƠNG ĐỐI, và tương đối với gốc khác nhau
-# tuỳ nguồn ingest:
-#   batch1 (L*, ingest_batch1.py + pipeline_g): tên file TRẦN, không kèm
-#     video_id ("L21_V001_000000_kf0001.jpg") -> PIPELINE_G_ROOT/<video_id>/
-#   batch2 (K*, ingest.py): "offline/02_keyframe_extraction/benchmark/..."
-#     (đã kèm video_id trong path) -> gốc repo
-# Nên phải thử lần lượt từng gốc, và với PIPELINE_G_ROOT còn phải tự chèn
-# video_id vào giữa — xem MongoStore.resolve_image_path.
-PIPELINE_G_ROOT = Path(_env("PIPELINE_G_ROOT", str(REPO_ROOT / "offline" / "02_keyframe_extraction" / "benchmark_batch1_v2" / "pipeline_g")))
-KEYFRAME_ROOTS: List[Path] = [
-    Path(_env("DATASET_ROOT", str(REPO_ROOT / "dataset_batch1"))),
-    REPO_ROOT,
-]
-VIDEO_ROOT = Path(_env("VIDEO_ROOT", str(REPO_ROOT / "dataset_batch1" / "videos" / "video")))
-# Bộ HLS build sẵn (fMP4/CMAF, playlist.m3u8 + init.mp4 + playlistN.m4s), một
-# thư mục con mỗi video_id — trình duyệt chỉ tải segment quanh vị trí đang xem
-# thay vì nguyên file mp4. Không phủ 100% kho, xem video.hls_dir().
-HLS_ROOT = Path(_env("HLS_ROOT", str(REPO_ROOT / "dataset_batch1" / "hls")))
+# DATA_ROOT chứa dataset/ và output/ (mặc định gốc repo, xem offline/paths.sh). Video gốc nằm ở
+# dataset/<batch>/..., mọi thứ preprocessing sinh ra ở output/<batch>/. image_path trong Mongo do
+# services/indexing ghi TƯƠNG ĐỐI VỚI DATA_ROOT ("output/batch1/layer_2/keyframes/pipeline_g/<video_id>/<kf>.jpg")
+# nên chỉ cần DATA_ROOT; PIPELINE_G_ROOT/<video_id>/ còn giữ cho bản ghi cũ chỉ có
+# tên file trần — xem MongoStore.resolve_image_path.
+DATA_ROOT = Path(_env("DATA_ROOT", str(REPO_ROOT)))
+PIPELINE_G_ROOT = DATA_ROOT / "output" / "batch1" / "layer_2" / "keyframes" / "pipeline_g"
+KEYFRAME_ROOTS: List[Path] = [DATA_ROOT]
+VIDEO_ROOTS: List[Path] = [DATA_ROOT / "output" / "video_faststart" / b for b in ("batch1", "batch2")]
+# Bản phát 720p faststart (tuỳ chọn) — CHỈ cho /frame/video; không có file thì dùng video gốc.
+PLAYBACK_ROOT = DATA_ROOT / "output" / "video_720"
+# pts_ms thật (ffprobe) cho video VFR — chỉ bộ AIC2026 cũ (N001–N100) cần. Xem core/vfr_pts.py.
+N_PTS_MS_PATH = DATA_ROOT / "output" / "n_pts_ms.jsonl"
+# Thumbnail keyframe tạo sẵn bởi make_thumbs.py, đúng khổ lưới của UI
+# (GRID_THUMB_WIDTH trong App.tsx) — /frame/image?w=THUMB_WIDTH đọc thẳng file,
+# không decode/resize lúc chạy. Đổi một bên thì phải đổi bên kia và chạy lại script.
+# Gộp mỗi video một file .pack (xem video.write_thumb_pack).
+THUMB_WIDTH = 480
+THUMB_ROOT = Path(_env("THUMB_ROOT", str(DATA_ROOT / "output" / "thumbs_480")))
 
 # ── Model ────────────────────────────────────────────────────────────────
 # SigLIP đã cache sẵn ở đây; trỏ HF_HOME vào để không phải tải lại 3,3 GB.
 HF_HOME = _env("HF_HOME", str(REPO_ROOT / "offline" / "04_embedding_extraction" / ".model_cache" / "huggingface"))
 
 # Máy dùng chung 8× RTX 2080 Ti 11 GB. Không được hardcode GPU 0 — nó thường đã
-# bị người khác chiếm. Đặt GPU_ID để ép một card cụ thể.
-GPU_ID = os.environ.get("GPU_ID")
+# bị người khác chiếm. Đặt SIGCLIP_GPU_ID để ép một card cụ thể cho retriever.
+SIGCLIP_GPU_ID = os.environ.get("SIGCLIP_GPU_ID")
 # fp16 giảm SigLIP so400m từ ~3,5 GB xuống ~1,8 GB, đủ để lọt vào phần VRAM còn
 # trống trên máy chung. Sai số fp16 không đáng kể với retrieval (chỉ xếp hạng).
 MODEL_DTYPE = _env("MODEL_DTYPE", "float16")
@@ -86,6 +97,8 @@ MIN_FREE_VRAM_MB = int(_env("MIN_FREE_VRAM_MB", "2500"))
 # Model dịch Việt→Anh chạy tại chỗ, dự phòng cho /rewrite khi Gemini treo (xem
 # core/models/translate.py). Nạp fp32 ~1.060 MB nên ngưỡng thấp hơn SigLIP.
 TRANSLATE_MODEL_ID = _env("TRANSLATE_MODEL_ID", "VietAI/envit5-translation")
+# Bản CTranslate2 của model trên, tạo bằng backend/prepare_translate.py.
+TRANSLATE_CT2_DIR = _env("TRANSLATE_CT2_DIR", str(REPO_ROOT / "offline" / "04_embedding_extraction" / ".model_cache" / "envit5-ct2"))
 MIN_FREE_VRAM_MB_TRANSLATE = int(_env("MIN_FREE_VRAM_MB_TRANSLATE", "1500"))
 # Ghim model dịch vào một card cụ thể, tách khỏi card retriever tự chọn. Bỏ
 # trống thì nó tự chọn card trống nhất như trước.
@@ -109,8 +122,8 @@ def pick_device(min_free_mb: int = None) -> str:
     dùng MIN_FREE_VRAM_MB.
     """
     need = MIN_FREE_VRAM_MB if min_free_mb is None else min_free_mb
-    if GPU_ID:
-        return "cuda:%s" % GPU_ID
+    if SIGCLIP_GPU_ID:
+        return "cuda:%s" % SIGCLIP_GPU_ID
     import subprocess
 
     try:
@@ -174,22 +187,19 @@ DRES_PASSWORD = _env("DRES_PASSWORD", "")
 # "cái ACTIVE đầu tiên" là may rủi — đặt ID ở đây để chốt đúng run cần nộp.
 DRES_EVALUATION_ID = _env("DRES_EVALUATION_ID", "")
 
+# Số khung cố định của mỗi khối TRAKE trên team-strip (UI không chỉnh được).
+TRAKE_SLOTS = int(_env("TRAKE_SLOTS", "7"))
+
 # ── Gemini ───────────────────────────────────────────────────────────────
 # Dịch vụ NGOÀI duy nhất của backend. Thiếu key thì mọi tính năng LLM tự tắt và
 # hệ thống chạy y như trước — không được để nó thành phụ thuộc bắt buộc.
 GEMINI_API_KEY = _env("GEMINI_API_KEY", "")
 GEMINI_TIMEOUT = float(_env("GEMINI_TIMEOUT", "30"))
-# Riêng rewrite cắt ở 1,5s (2026-08-12, theo yêu cầu người dùng). Nó chỉ sinh
-# ~20 token, lúc khoẻ là 0,7-1,2s, nhưng endpoint Gemini có những đợt vài phút
-# treo hẳn 26-30s (đo 2026-08-12: 7/24 lượt, 5 lượt chạm trần 30s; cùng lúc đó
-# www.gstatic.com vẫn 0,16s nên không phải mạng phía mình). Quá hạn thì lùi
-# thẳng sang model dịch tại chỗ (~0,34s) chứ không thử lại — xem
-# core/llm/rewrite.py. Cái giá đã biết: những lượt Gemini khoẻ nhưng chậm
-# (đo được 1,13-1,17s) nằm sát trần nên thỉnh thoảng vẫn bị cắt oan.
-# VQA vẫn dùng GEMINI_TIMEOUT vì nó gửi ảnh và tốn 5-9s là bình thường.
+# DEPRECATED (2026-09-18): /rewrite giờ dùng model dịch tại chỗ, không còn gọi
+# Gemini. Giữ lại biến để .env cũ không lỗi, nhưng giá trị không dùng ở đâu.
 GEMINI_REWRITE_TIMEOUT = float(_env("GEMINI_REWRITE_TIMEOUT", "1.5"))
 
-# ── AIC2026 Read API (services/indexing) ───────────────────────────────
+# ── AIC2026 Read API (services/indexing) ──────────────────────────────────────────
 # Wrapper HTTP quanh CÙNG MỘT Milvus mà backend này cũng nối trực tiếp (cổng
 # 19531 = milvus-standalone). Dùng làm đường tắt tuỳ chọn khi search chỉ còn
 # đúng một video_id (xem core/read_api.py) — lỗi/không chạy thì tự lùi về
@@ -208,12 +218,23 @@ IMAGE_BACKEND_URL = _env("IMAGE_BACKEND_URL", "http://127.0.0.1:8447")
 # ── Tham số tìm kiếm mặc định ────────────────────────────────────────────
 # Độ sâu retrieval, áp cho MỌI nhánh như nhau — vector lẫn text.
 TOP_K = int(_env("TOP_K", "5000"))
-# Trần `top_k` lúc validate request, khớp giới hạn của Milvus/indexing service.
+# Trần `top_k` lúc validate request, khớp giới hạn của Milvus/services/indexing.
 MILVUS_MAX_TOP_K = 16384
+# Ô loại trừ: ẩn mọi frame có cosine SigLIP2 ≥ ngưỡng này với frame kéo vào.
+# Đo 2026-09-25 trên 15 intro/trường quay: logo/hoạt hình ở 0.95 chỉ trúng chính
+# nó, 0.97 sót tới 80% frame của vài intro, 0.85 ẩn nhầm cảnh thật cùng chủ đề
+# (intro hạt gạo → cảnh gạo trong bản tin). Người dùng chọn 0.90. Cảnh trường
+# quay thì ngưỡng nào cũng kéo theo người dẫn khác tập — UI hiện frame bị ẩn.
+EXCLUDE_SIMILARITY = float(_env("EXCLUDE_SIMILARITY", "0.90"))
 # Elasticsearch BÁO LỖI chứ không cắt bớt khi `size` vượt index.max_result_window.
 # Chặn size của nhánh ocr/asr và của bộ lọc object.
 ES_MAX_RESULT_WINDOW = 10000
 MAX_ANSWERS = 100                            # trần cứng của đề: tối đa 100 dòng/truy vấn
+# Trần "Load more" ở UI (2026-09-15) — CHỈ để duyệt/tìm ảnh đúng khi nó rớt
+# ngoài top 100, KHÔNG liên quan điểm số (điểm chỉ tính R@1..R@100, tức
+# MAX_ANSWERS). `results = ranked[:limit]` đã cắt từ `top_k` (5000) ứng viên
+# CÓ SẴN nên xin thêm không tốn thêm tính toán gì, chỉ là trả về nhiều hơn.
+MAX_ANSWERS_BROWSE = int(_env("MAX_ANSWERS_BROWSE", "500"))
 
 # ── Late fusion (RRF) của mode simi ──────────────────────────────────────
 # score(frame) = Σ weight / (RRF_K + rank). Chỉ TỈ LỆ giữa các weight có tác
@@ -230,10 +251,14 @@ MAX_ANSWERS = 100                            # trần cứng của đề: tối 
 # nên ASR định vị được vùng chứ không phân biệt nổi frame — mà điểm thi ăn nặng
 # ở R@1. Đo trên 40 frame ngẫu nhiên sau khi siết cách match (xem
 # core/stores/elastic.py): OCR đưa frame đúng lên hạng 1 được 32%, ASR 28%.
-RRF_K = int(_env("RRF_K", "30")) #he so muot
+RRF_K = int(_env("RRF_K", "60")) #he so muot
 RRF_W_MILVUS = float(_env("RRF_W_MILVUS", "9"))
-RRF_W_OCR = float(_env("RRF_W_OCR", "8"))
+RRF_W_OCR = float(_env("RRF_W_OCR", "9"))
 RRF_W_ASR = float(_env("RRF_W_ASR", "10"))
+# Ba nhánh caption (BM25 + bge-m3 + Vietnamese_Embedding, cùng một weight). Đo hệ thống thật 2026-11-22 (60 câu, cả kho):
+# short 0,360/0,415/0,377; long 0,567/0,736/0,741; user 0,340/0,497/0,517; short+chữ OCR 0,820/0,780/0,596.
+# w=9 lấn nhánh OCR (9) nên chọn 3. 0 = tắt cả ba nhánh.
+RRF_W_CAPTION = float(_env("RRF_W_CAPTION", "3"))
 # `min_match` mặc định = tỉ lệ này nhân số query, làm tròn lên.
 DEFAULT_MIN_MATCH_RATIO = float(_env("DEFAULT_MIN_MATCH_RATIO", "0.5"))
 

@@ -22,7 +22,7 @@ MIN_SCORE_DESC = (
 app = FastAPI(
     title="AIC2026 Read API",
     description=(
-        "HTTP wrapper quanh Mongo/Milvus/Elasticsearch của indexing service để search và đọc "
+        "HTTP wrapper quanh Mongo/Milvus/Elasticsearch của services/indexing để search và đọc "
         "dữ liệu đã ingest (không cần cài pymongo/pymilvus/elasticsearch hay join "
         "Docker network). Mọi endpoint trừ /health cần header `X-API-Key`.\n\n"
         "Mọi kết quả /search/* trả cả `keyframe_id` (khoá nội bộ, chỉ dùng để gọi lại "
@@ -50,10 +50,11 @@ def require_api_key(x_api_key: str = Header(default="")) -> None:
 class SearchVectorRequest(BaseModel):
     model_config = ConfigDict(json_schema_extra={
         "examples": [
+            {"model": "beit3", "vector": [0.01, -0.02, "... (1024 chiều)"], "top_k": 20},
             {"model": "siglip2", "vector": [0.01, -0.02, "... (1152 chiều)"], "top_k": 20},
         ]
     })
-    model: Literal["siglip2"]
+    model: Literal["beit3", "siglip2"]
     vector: list[float]
     top_k: int = 100
     video_ids: list[str] | None = Field(default=None, description=VIDEO_IDS_DESC)
@@ -107,8 +108,8 @@ def health():
     "/search/vector", dependencies=[Depends(require_api_key)],
     summary="Tìm bằng vector embedding (candidate generation)",
     description=(
-        "Bạn tự encode text/ảnh thành vector, Reader không encode hộ. `model` hiện chỉ nhận "
-        "`siglip2` (1152D). Score là Milvus COSINE similarity "
+        "Bạn tự encode text/ảnh thành vector, Reader không encode hộ. `model` là "
+        "`beit3` (1024D) hoặc `siglip2` (1152D). Score là Milvus COSINE similarity "
         "(∈ [-1, 1]), `min_score` lọc trực tiếp trên thang này qua Milvus range search.\n\n"
         "Không hỗ trợ `frame_ids` (chỉ các endpoint text mới lọc được theo frame) — "
         "pipeline rerank là: lấy candidate rộng ở đây rồi truyền `frame_ids` vào `/search/*` text."
@@ -122,7 +123,7 @@ def search_vector(req: SearchVectorRequest, reader: Reader = Depends(get_reader)
 @app.post(
     "/search/ocr", dependencies=[Depends(require_api_key)],
     summary="Tìm theo chữ trong khung hình (OCR)",
-    description="Match trên `ocr_text` (PaddleOCR gốc) + `ocr_api` (đã hiệu đính). Score là BM25.",
+    description="Match trên `ocr_text` (OCR Gemma) + `ocr_api` (đã hiệu đính). Score là BM25.",
 )
 def search_ocr(req: SearchQueryRequest, reader: Reader = Depends(get_reader)):
     return reader.search_ocr(req.query, top_k=req.top_k, video_ids=req.video_ids, frame_ids=req.frame_ids)

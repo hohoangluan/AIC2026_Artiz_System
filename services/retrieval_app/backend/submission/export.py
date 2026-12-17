@@ -11,6 +11,15 @@ import csv
 import io
 from typing import List
 
+from core import vfr_pts
+
+
+def _submit_frame(it: dict):
+    """N001–N100 là VFR: BTC cho nộp pts_ms thay frame_idx (§2026-09-25) cho
+    KIS/QA. TRAKE không dùng nhóm này nên không đi qua đây."""
+    ms = vfr_pts.pts_ms(it["video_id"], it["frame_idx"])
+    return it["frame_idx"] if ms is None else ms
+
 
 def _csv_field(value) -> str:
     s = str(value)
@@ -37,10 +46,10 @@ def to_csv(task_type: str, items: List[dict]) -> str:
         elif task_type == "qa":
             buf.write("%s,%s,%s\n" % (
                 _csv_field(it["video_id"]),
-                _csv_field(it["frame_idx"]),
+                _csv_field(_submit_frame(it)),
                 _quoted_answer(it.get("answer", "")),
             ))
         else:
-            writer.writerow([it["video_id"], it["frame_idx"]])
+            writer.writerow([it["video_id"], _submit_frame(it)])
 
     return buf.getvalue()

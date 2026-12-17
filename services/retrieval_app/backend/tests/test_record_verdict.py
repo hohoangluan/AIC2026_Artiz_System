@@ -1,6 +1,6 @@
 """Unit test cho `routers.submission._record_verdict` — Mongo/DRES đều giả,
 không chạm mạng/DB thật. Trọng tâm: tính năng PHỤ này không được phép làm
-hỏng một lần nộp đã thành công (§3.5 AGENTS.md)."""
+hỏng một lần nộp đã thành công."""
 from routers.submission import _record_verdict
 from submission.dres import DresError
 
@@ -78,3 +78,51 @@ def test_dres_loi_van_tra_verdict_cho_ui_chi_khong_ghi_duoc_mongo():
 
     assert v == "WRONG"
     assert ctx.mongo.verdicts.docs == {}
+
+
+class FakeTrakeDres(FakeDres):
+    def __init__(self):
+        FakeDres.__init__(self, task="trake2")
+        self.sent = []
+
+    def submit_trake(self, video_id, frame_ids):
+        self.sent.append("TR-%s-%s" % (video_id, ",".join(str(f) for f in frame_ids)))
+        return {"submission": "WRONG"}
+
+
+class FakeFrames(object):
+    def count_documents(self, filt, limit=1):
+        return 1
+
+
+class FakeVideoMongo(FakeMongo):
+    def __init__(self):
+        FakeMongo.__init__(self)
+        self.frames = FakeFrames()
+
+    def get_video(self, vid):
+        return {"num_keyframes": 0}
+
+
+def test_submit_trake_nop_mot_frame_khi_n_lon_hon():
+    """N=2 mà chỉ nộp 1 frame → `TR-V1-10`, không cần giỏ (route không nhận Basket)."""
+    import asyncio
+    from routers.submission import SubmitTrakeIn, submit_trake
+
+    ctx = FakeCtx(FakeTrakeDres(), FakeVideoMongo())
+    r = asyncio.run(submit_trake("luanhh", SubmitTrakeIn(video_id="V1", frame_ids=[10]), n_stages=2, ctx=ctx))
+
+    assert r.ok and r.verdict == "WRONG"
+    assert ctx.dres.sent == ["TR-V1-10"]
+
+
+def test_submit_trake_thua_giai_doan_bi_chan():
+    import asyncio
+    import pytest
+    from fastapi import HTTPException
+    from routers.submission import SubmitTrakeIn, submit_trake
+
+    ctx = FakeCtx(FakeTrakeDres(), FakeVideoMongo())
+    with pytest.raises(HTTPException):
+        asyncio.run(submit_trake("u", SubmitTrakeIn(video_id="V1", frame_ids=[1, 2, 3]), n_stages=2, ctx=ctx))
+    assert ctx.dres.sent == []

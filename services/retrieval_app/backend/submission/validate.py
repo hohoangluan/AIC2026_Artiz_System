@@ -50,18 +50,17 @@ def validate(
     issues: List[Issue] = []
 
     if task_type == "trake":
-        frames = item.get("frame_ids") or []
+        frames = trim_tail(item.get("frame_ids") or [])
         if not frames:
             return [Issue(None, "chua chon giai doan nao")]
-        if n_stages is not None and len(frames) != n_stages:
-            issues.append(Issue(None, "co %d frame, truy van can %d" % (len(frames), n_stages)))
-        if any(f is None or f < 0 for f in frames):
-            issues.append(Issue(None, "frame_idx am hoac rong"))
+        # Ngắn hơn N là hợp lệ (giai đoạn cuối để trống), chỉ thừa mới sai.
+        if n_stages is not None and len(frames) > n_stages:
+            issues.append(Issue(None, "co %d frame, chi co %d giai doan" % (len(frames), n_stages)))
         filled = [f for f in frames if f is not None]
-        # Thứ tự sự kiện phải tăng dần theo thời gian (§9.6) — chỉ so trên các
-        # giai đoạn đã chọn, giai đoạn còn trống đã bị chặn ở check phía trên.
-        if filled != sorted(filled):
-            issues.append(Issue(None, "frame_ids khong tang dan theo thu tu su kien"))
+        if len(filled) != len(frames):
+            issues.append(Issue(None, "con giai doan trong o giua chuoi"))
+        if any(f < 0 for f in filled):
+            issues.append(Issue(None, "frame_idx am"))
         if len(set(filled)) != len(filled):
             issues.append(
                 Issue(None, "dung lai cung mot frame cho nhieu giai doan", blocking=False)
@@ -100,6 +99,14 @@ def validate(
                 )
 
     return issues
+
+
+def trim_tail(frame_ids: list) -> list:
+    """Giai đoạn trống ở CUỐI chuỗi chỉ là slot UI chưa điền, không phải lỗi."""
+    ids = list(frame_ids)
+    while ids and ids[-1] is None:
+        ids.pop()
+    return ids
 
 
 def blocking(issues: List[Issue]) -> List[Issue]:

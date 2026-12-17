@@ -1,0 +1,118 @@
+# Cổng 8445 ra ngoài. /frame/* đi THẲNG tới process ảnh: qua
+# proxy httpx trong main.py thì mỗi chunk ảnh cần GIL của process search — đo
+# 2026-09-24, 60 ảnh trong lúc 5 lượt /search chạy: qua main.py 2,76s, thẳng 0,35s.
+worker_processes 4;
+events { worker_connections 1024; }
+
+http {
+  include /etc/nginx/mime.types;
+  sendfile on;
+  # mp4 + ui/dist nằm trên NFS: đọc chặn thì cả worker (mọi kết nối của nó) đứng theo — đẩy sang thread pool.
+  aio threads;
+  access_log off;
+  gzip on;
+  gzip_types text/css application/javascript application/json;
+
+  # Docker rootless không vào được 127.0.0.1 của máy -> gọi backend qua IP LAN.
+  upstream main { server ${BACKEND_HOST}:8449; keepalive 16; }
+  # /search chia cho 8449 + các process search phụ (run.sh SEARCH_WORKERS): một
+  # process chỉ chạy một lượt search một lúc vì GIL. least_conn: lượt mới vào
+  # process đang rảnh nhất.
+  upstream search {
+    least_conn;
+    server ${BACKEND_HOST}:8449;
+    keepalive 16;
+  }
+  upstream img { server ${BACKEND_HOST}:8447; keepalive 32; }
+
+  # Ảnh frame không đổi theo URL (video_id+frame_idx+w) -> cache trong RAM (tmpfs ở
+  # docker-compose): người thứ hai xem cùng ảnh khỏi đi Python + NFS. Đo 100 thumbnail,
+  # 6 kết nối: chưa cache 1,05s, nginx cache 0,23s.
+  proxy_cache_path /var/cache/nginx/img levels=1:2 keys_zone=img:64m max_size=3g inactive=30d use_temp_path=off;
+  # Không kèm $scheme: bản http (8445) và https (8448) dùng chung một cache.
+  proxy_cache_key $proxy_host$request_uri;
+
+  # Có Upgrade (WebSocket giỏ hàng) thì chuyển tiếp, không thì Connection rỗng để giữ keepalive.
+  map $http_upgrade $connection_upgrade { default upgrade; '' ''; }
+
+  server {
+    listen 8445;
+    # HTTPS + HTTP/2 (tls/, run.sh tự sinh chứng chỉ tự ký — cài server.crt vào trình duyệt): mọi request đi chung MỘT
+    # kết nối thay vì 6 kết nối HTTP/1.1, lưới 100 ảnh không còn chặn Range của video. Chứng chỉ phải
+    # được tin: Chrome không dùng HTTP cache khi chứng chỉ lỗi.
+    listen 8448 ssl;
+    http2 on;
+    ssl_certificate /etc/nginx/tls/server.crt;
+    ssl_certificate_key /etc/nginx/tls/server.key;
+    client_max_body_size 20m;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 3600s;
+
+    # mp4 qua Python (FileResponse ở 8447) tốn ~6 ms CPU/MB và giành GIL với việc
+    # decode frame; nginx sendfile gần như 0 CPU. Thứ tự giống video.playback_path();
+    # thiếu file (N*.mov gốc, video lạ) thì lùi về backend như cũ.
+    location = /frame/video {
+      if ($arg_video_id !~ "^[A-Za-z0-9_-]+$") { return 404; }
+      root /videoroot;
+      default_type video/mp4;
+      types { }
+      add_header Cache-Control "public, max-age=2592000";
+      try_files /b1/$arg_video_id.mp4 /b2/$arg_video_id.mp4 @img;
+    }
+    location @img {
+      proxy_pass http://img;
+      proxy_read_timeout 60s;
+      proxy_buffering off;
+    }
+
+    location = /frame/image {
+      proxy_pass http://img;
+      # 3600s (cho WebSocket giỏ) thì ảnh treo là trình duyệt chờ cả tiếng.
+      proxy_read_timeout 60s;
+      proxy_cache img;
+      proxy_cache_valid 200 30d;
+      proxy_cache_lock on;
+    }
+
+    # Danh sách keyframe / metadata một frame chỉ đổi khi ingest lại -> cache ngắn.
+    # KHÔNG cache /frame/neighbors: nó còn kích nạp nền (warm_window).
+    location ~ ^/frame/(keyframes|info)$ {
+      proxy_pass http://img;
+      proxy_read_timeout 60s;
+      proxy_cache img;
+      proxy_cache_valid 200 1h;
+      add_header Cache-Control "public, max-age=600";
+    }
+
+    location /frame/ {
+      proxy_pass http://img;
+      proxy_read_timeout 60s;
+      proxy_buffering off;
+    }
+
+    # build.sh xoá rồi tạo lại dist/ nên mount thư mục cha ui/.
+    location = / {
+      root /uiroot/dist;
+      try_files /index.html =404;
+      add_header Cache-Control no-cache;
+    }
+    location /assets/ {
+      root /uiroot/dist;
+      add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    # Card của một process bị người khác chiếm hết VRAM thì nó trả 503: thử process
+    # khác. /search chỉ đọc nên gửi lại POST không hại gì.
+    location = /search {
+      proxy_pass http://search;
+      proxy_next_upstream error timeout http_502 http_503 non_idempotent;
+    }
+
+    location / {
+      proxy_pass http://main;
+    }
+  }
+}

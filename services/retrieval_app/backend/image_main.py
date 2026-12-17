@@ -1,6 +1,6 @@
 """Process RIÊNG chỉ phục vụ /frame/* (ảnh keyframe + video gốc).
 
-Tách khỏi main.py (2026-08-21, xem AGENTS.md §3.4/§4) để đọc đĩa/decode mp4
+Tách khỏi main.py (2026-08-21) để đọc đĩa/decode mp4
 không còn tranh GIL với /search CPU-bound — hai process, hai GIL độc lập.
 Chỉ include `inspect.router`, KHÔNG import routers/tasks.py hay core/models
 nào nạp GPU: `Context()` ở process này chỉ mở kết nối Mongo (đường dẫn ảnh +

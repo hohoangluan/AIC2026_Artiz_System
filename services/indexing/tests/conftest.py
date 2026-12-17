@@ -33,17 +33,17 @@ def reader_with_data(cfg, clean_mongo, tmp_path):
     kfid = "v001_f0001"
     w.upsert_frame({"video_id": "v001", "keyframe_id": kfid, "shot_id": "v001_000007",
                     "frame_idx": 1501, "timestamp_ms": 60040,
-                    "image_path": "offline/02_keyframe_extraction/x/v001_f0001.jpg"})
+                    "image_path": "layer_2/x/v001_f0001.jpg"})
     w.enrich_frame(kfid, objects={"person": 0.92}, ocr_text="chợ hoa tết", caption="một khu chợ")
 
     mv = MilvusStore(cfg, suffix="_test")
     mv.drop_all(); mv.create_collections()
-    vec = np.random.rand(1152).astype(np.float32)
+    vec = np.random.rand(1024).astype(np.float32)
     vec /= np.linalg.norm(vec)
     np.save(tmp_path / "v001.npy", vec.reshape(1, -1))
     (tmp_path / "v001_ids.json").write_text(json.dumps([kfid]))
-    MilvusIndexer(clean_mongo, mv).index_video("v001", "siglip2", str(tmp_path))
-    mv.client.flush(mv.collection_names()["siglip2"])
+    MilvusIndexer(clean_mongo, mv).index_video("v001", "beit3", str(tmp_path))
+    mv.client.flush(mv.collection_names()["beit3"])
 
     es = ElasticStore(cfg, index_name="frame_text_test")
     es.drop_index(); es.create_index()

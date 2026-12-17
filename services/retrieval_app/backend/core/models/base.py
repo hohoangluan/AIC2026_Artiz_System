@@ -3,10 +3,24 @@
 Thêm model mới = thêm một file implement lớp này + một dòng trong registry.py.
 Không phải sửa gì trong core/search.py.
 """
+from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 from abc import ABC, abstractmethod
 from typing import List
 
 import numpy as np
+
+
+# PyTorch giữ một handle cuBLAS (tốn VRAM) cho MỖI luồng đang sống; /search mở luồng mới cho từng
+# nhánh × giai đoạn × người dùng nên VRAM phình theo tải rồi OOM (503, gặp thật 2026-12-17).
+_gpu_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")
+
+
+def on_gpu_thread(f):
+    @wraps(f)
+    def run(*args):
+        return _gpu_thread.submit(f, *args).result()
+    return run
 
 
 class Encoder(ABC):

@@ -1,15 +1,19 @@
-fastapi==0.115.6
-uvicorn==0.34.0
-websockets==15.0.1
-pydantic==2.10.6
+# Python 3.11. Install torch first for your CUDA version:
+#   pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+fastapi==0.162.5
+uvicorn[standard]==0.54.0
+websockets==17.4
+pydantic==2.14.3
 httpx==0.28.1
-PyYAML==6.0.2
-pymongo==4.9.2
-elasticsearch==9.0.1
-pymilvus==2.6.1
-numpy==1.26.4
-Pillow==10.4.0
-opencv-python-headless==4.10.0.84
-transformers==4.46.3
-sentencepiece>=0.2,<0.3
-# Install torch separately for the CUDA version used by your machine.
+PyYAML==6.0.3
+pymongo==4.19.0
+elasticsearch==8.19.3
+pymilvus==3.0.3
+numpy==2.4.6
+pillow==13.0.0
+opencv-python-headless==5.0.0.93
+# transformers 5.x breaks SigLIP2 loading; keep this pin.
+transformers==4.51.3
+accelerate==1.15.0
+ctranslate2==4.9.3
+sentencepiece==0.2.3

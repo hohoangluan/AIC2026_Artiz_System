@@ -6,10 +6,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_keyframes_and_hls_can_use_external_data_directory(tmp_path):
-    env = dict(os.environ, PIPELINE_G_ROOT=str(tmp_path / 'frames'), HLS_ROOT=str(tmp_path / 'hls'))
+def test_data_can_live_outside_the_repo(tmp_path):
     result = subprocess.run(
-        [sys.executable, '-c', 'from config import settings; print(settings.PIPELINE_G_ROOT); print(settings.HLS_ROOT)'],
-        cwd=ROOT / 'services/retrieval_app/backend', env=env, capture_output=True, text=True, check=True,
+        [sys.executable, '-c', 'from config import settings; print(settings.KEYFRAME_ROOTS[0]); print(settings.VIDEO_ROOTS[0])'],
+        cwd=ROOT / 'services/retrieval_app/backend', env=dict(os.environ, DATA_ROOT=str(tmp_path)), capture_output=True, text=True, check=True,
     )
-    assert result.stdout.splitlines() == [str(tmp_path / 'frames'), str(tmp_path / 'hls')]
+    assert result.stdout.splitlines() == [str(tmp_path), str(tmp_path / 'output/video_faststart/batch1')]

@@ -5,6 +5,8 @@ quả và các luật giao/lọc, không phải chất lượng retrieval (đã 
 """
 import threading
 
+import pytest
+
 from core.schemas import Filters, FrameRef, SearchRequest, Stage
 from core.search import solve
 
@@ -354,7 +356,7 @@ def test_diem_chuoi_dung_cong_thuc_chain_score():
         ctx,
     )
 
-    rrf = settings.RRF_W_MILVUS / (settings.RRF_K + 1)  # weighted rank-1 hit in each stage
+    rrf = settings.RRF_W_MILVUS / (settings.RRF_K + 1)  # một hit duy nhất -> hạng 1 ở mỗi giai đoạn
     decay = 0.5 ** (400 / settings.CHAIN_DECAY_HALF_LIFE)
     assert abs(res.chains[0].score - (rrf + rrf) * decay) < 1e-9
 
@@ -399,3 +401,55 @@ def test_moi_giai_doan_giu_goi_y_rieng_cua_no():
 
     assert ctx.milvus.calls == 3
     assert [x.frame_idx for x in res.chains[0].frames] == [100, 500]
+
+
+# ── Ô loại trừ ───────────────────────────────────────────────────────────
+
+def test_loai_tru_an_frame_gan_giong_o_moi_giai_doan():
+    """Frame gần như y hệt frame loại trừ biến mất khỏi kết quả của MỌI giai
+    đoạn; response báo số frame bị ẩn và vài frame điểm thấp nhất."""
+    class _MilvusNear(_Milvus):
+        def near_duplicates(self, collection, refs, radius):
+            return [[(f("V1", 10), 1.0), (f("V2", 5), 0.97), (f("V3", 7), 0.951)]]
+
+    ctx = _Ctx(_MilvusNear({
+        "intro": [(f("V1", 10), 0.9), (f("V1", 40), 0.5)],
+        "logo": [(f("V2", 5), 0.9), (f("V2", 50), 0.4)],
+    }))
+    req = SearchRequest(
+        stages=[Stage(queries=["intro"]), Stage(queries=["logo"])],
+        exclude_refs=[f("V1", 10)],
+    )
+    single = solve(SearchRequest(stages=[Stage(queries=["intro"])], exclude_refs=[f("V1", 10)]), ctx)
+
+    assert idxs(single) == [40]
+    assert solve(req, ctx).chains == [], "V1 mat giai doan 2, V2 mat giai doan 1"
+    ex = single.exclusions[0]
+    assert (ex.hidden, [(e.frame.frame_idx, e.score) for e in ex.edge]) == (3, [(10, 1.0), (5, 0.97), (7, 0.951)])
+
+
+
+@pytest.mark.parametrize("stages, depth", [
+    ([Stage(queries=["x", "", " "])], 2000),
+    ([Stage(queries=["x"], filters=Filters(ocr="chu"))], 2000),
+    ([Stage(queries=["x", "y"])], 5000),
+    ([Stage(queries=["x"]), Stage(queries=["y"])], 5000),
+    ([Stage(queries=["x"], filters=Filters(objects=["Person"]))], 5000),
+    ([Stage(filters=Filters(ocr="chu"))], 5000),
+])
+def test_chi_tim_don_gian_moi_ha_do_sau(stages, depth):
+    seen = []
+
+    class Milvus(_Milvus):
+        def search(self, collection, query, top_k, video_ids=None):
+            seen.append(top_k)
+            return []
+
+    class Elastic(_Elastic):
+        def search_ocr(self, text, top_k, video_ids=None):
+            seen.append(top_k)
+            return []
+
+    solve(SearchRequest(stages=stages, auto_translate=False), _Ctx(Milvus({}), Elastic()))
+
+    assert set(seen) == {depth}

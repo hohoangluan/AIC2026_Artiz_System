@@ -33,7 +33,7 @@ def test_search_vector_endpoint_returns_hits(cfg, reader_with_data, api_client):
     app.dependency_overrides[get_reader] = lambda: test_reader
 
     resp = api_client.post("/search/vector",
-                            json={"model": "siglip2", "vector": vec.tolist(), "top_k": 5},
+                            json={"model": "beit3", "vector": vec.tolist(), "top_k": 5},
                             headers={"X-API-Key": "secret123"})
 
     assert resp.status_code == 200
@@ -61,7 +61,7 @@ def test_search_vector_endpoint_filters_by_video_ids(cfg, reader_with_data, api_
     app.dependency_overrides[get_reader] = lambda: test_reader
 
     resp = api_client.post("/search/vector",
-                            json={"model": "siglip2", "vector": vec.tolist(), "top_k": 5,
+                            json={"model": "beit3", "vector": vec.tolist(), "top_k": 5,
                                   "video_ids": ["v999_never_ingested"]},
                             headers={"X-API-Key": "secret123"})
 
@@ -169,7 +169,7 @@ def test_search_vector_endpoint_filters_by_min_score(cfg, reader_with_data, api_
     app.dependency_overrides[get_reader] = lambda: test_reader
 
     resp = api_client.post("/search/vector",
-                            json={"model": "siglip2", "vector": vec.tolist(), "top_k": 5, "min_score": 1.5},
+                            json={"model": "beit3", "vector": vec.tolist(), "top_k": 5, "min_score": 1.5},
                             headers={"X-API-Key": "secret123"})
 
     assert resp.status_code == 200
@@ -221,7 +221,7 @@ def test_frames_endpoint_preserves_order_and_skips_unknown(cfg, clean_mongo, api
     for i, kfid in enumerate(["v001_f0001", "v001_f0002"], start=1):
         w.upsert_frame({"video_id": "v001", "keyframe_id": kfid, "shot_id": "v001_000007",
                            "frame_idx": 1500 + i, "timestamp_ms": 60000 + i,
-                           "image_path": f"offline/02_keyframe_extraction/x/{kfid}.jpg"})
+                           "image_path": f"layer_2/x/{kfid}.jpg"})
 
     test_reader = Reader.__new__(Reader)
     test_reader.mongo, test_reader.data_root = clean_mongo, "/data"
@@ -234,7 +234,7 @@ def test_frames_endpoint_preserves_order_and_skips_unknown(cfg, clean_mongo, api
     assert resp.status_code == 200
     body = resp.json()
     assert [d["keyframe_id"] for d in body] == ["v001_f0002", "v001_f0001"]
-    assert body[0]["image_path"] == "/data/offline/02_keyframe_extraction/x/v001_f0002.jpg"
+    assert body[0]["image_path"] == "/data/layer_2/x/v001_f0002.jpg"
 
 
 @pytest.mark.integration
@@ -282,10 +282,3 @@ def test_transcript_endpoint_returns_overlapping_segments(cfg, clean_mongo, api_
     assert resp.status_code == 200
     body = resp.json()
     assert [s["seg_id"] for s in body] == ["v001_seg000", "v001_seg001"]
-
-@pytest.mark.parametrize('model', ['beit3', 'siglip', 'clip32'])
-def test_vector_api_rejects_retired_encoders(model):
-    from pydantic import ValidationError
-    from api.main import SearchVectorRequest
-    with pytest.raises(ValidationError):
-        SearchVectorRequest(model=model, vector=[0.0] * 1152)

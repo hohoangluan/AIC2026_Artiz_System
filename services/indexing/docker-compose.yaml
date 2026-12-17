@@ -1,113 +1,131 @@
+# Cổng host chỉ mở ở 127.0.0.1 (mật khẩu mặc định) và lệch khỏi cổng chuẩn (19531, 27018, 19201…) để
+# không đụng dịch vụ khác trên máy dùng chung; khớp mặc định của retrieval_app/backend/config/settings.py.
 services:
   etcd:
+    container_name: milvus-etcd
+    restart: unless-stopped
     image: quay.io/coreos/etcd:v3.5.25
     environment:
-    - ETCD_AUTO_COMPACTION_MODE=revision
-    - ETCD_AUTO_COMPACTION_RETENTION=1000
-    - ETCD_QUOTA_BACKEND_BYTES=4294967296
-    - ETCD_SNAPSHOT_COUNT=50000
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
     volumes:
-    - etcd_data:/etcd
-    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379
-      --data-dir /etcd
+      - etcd_data:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
     healthcheck:
-      test:
-      - CMD
-      - etcdctl
-      - endpoint
-      - health
+      test: ["CMD", "etcdctl", "endpoint", "health"]
       interval: 30s
       timeout: 20s
       retries: 3
+
   minio:
-    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
+    container_name: milvus-minio
+    restart: unless-stopped
+    # minio/minio đã bị gỡ khỏi Docker Hub lẫn quay.io; bitnamilegacy giữ đúng bản 2024-05-28
+    # (entrypoint riêng của Bitnami, không nhận `command: minio server`).
+    image: bitnamilegacy/minio:2024.5.28
     environment:
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
     volumes:
-    - minio_data:/minio_data
-    command: minio server /minio_data --console-address ":9001"
+      - minio_data:/bitnami/minio/data
     healthcheck:
-      test:
-      - CMD
-      - mc
-      - ready
-      - local
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 30s
       timeout: 20s
       retries: 3
+
   standalone:
+    container_name: milvus-standalone
+    restart: unless-stopped
     image: milvusdb/milvus:v2.6.11
-    command:
-    - milvus
-    - run
-    - standalone
+    command: ["milvus", "run", "standalone"]
     security_opt:
-    - seccomp:unconfined
+      - seccomp:unconfined
     environment:
       MINIO_REGION: us-east-1
       ETCD_ENDPOINTS: etcd:2379
       MINIO_ADDRESS: minio:9000
     volumes:
-    - milvus_data:/var/lib/milvus
+      - milvus_data:/var/lib/milvus
     healthcheck:
-      test:
-      - CMD
-      - curl
-      - -f
-      - http://localhost:9091/healthz
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
       interval: 30s
       start_period: 90s
       timeout: 20s
       retries: 3
-    depends_on:
-      etcd:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
     ports:
-    - 127.0.0.1:19531:19530
+      - "127.0.0.1:19531:19530"
+      - "127.0.0.1:19092:9091"
+    depends_on:
+      - "etcd"
+      - "minio"
+  attu:
+    container_name: milvus-attu
+    image: zilliz/attu:latest
+    environment:
+      MILVUS_URL: standalone:19530
+    ports:
+      - "127.0.0.1:8010:3000"
+    depends_on:
+      - "standalone"
+
   mongodb:
+    container_name: app-mongodb
+    restart: unless-stopped
     image: mongo:7
     environment:
       MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: rootpass
     volumes:
-    - mongo_data:/data/db
+      - mongo_data:/data/db
+    ports:
+      - "127.0.0.1:27018:27017"
     healthcheck:
-      test:
-      - CMD
-      - mongosh
-      - --eval
-      - db.adminCommand('ping')
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
       interval: 30s
       timeout: 20s
       retries: 3
-    ports:
-    - 127.0.0.1:27018:27017
+
   elasticsearch:
+    container_name: app-elasticsearch
+    restart: unless-stopped
+    # Build từ repo plugin tiếng Việt: nó tự compile native lib coccoc-tokenizer
+    # rồi build & cài plugin analysis-vietnamese khớp ES_VERSION.
     build:
       context: https://github.com/duydo/elasticsearch-analysis-vietnamese.git#master
       args:
-        ES_VERSION: 9.3.0
+        ES_VERSION: "9.3.0"
     environment:
       discovery.type: single-node
-      xpack.security.enabled: 'false'
-      ES_JAVA_OPTS: -Xms512m -Xmx512m
-      http.cors.enabled: 'true'
-      http.cors.allow-origin: http://localhost:8081
+      xpack.security.enabled: "false"
+      # 512 MB thì trần max_clause_count thấp, câu OCR dài + fuzzy bị 400 "too many clauses".
+      ES_JAVA_OPTS: "-Xms2g -Xmx2g"
+      # Ổ gần đầy thì ES 9 từ chối cấp shard, cluster đứng RED và lệnh tạo index treo.
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      http.cors.enabled: "true"
+      http.cors.allow-origin: "http://localhost:8084"
     volumes:
-    - es_data:/usr/share/elasticsearch/data
+      - es_data:/usr/share/elasticsearch/data
+    ports:
+      - "127.0.0.1:19201:9200"
     healthcheck:
-      test:
-      - CMD-SHELL
-      - curl -sf http://localhost:9200/_cluster/health || exit 1
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
       interval: 30s
       timeout: 20s
       retries: 3
+
+  elasticvue:
+    container_name: app-elasticvue
+    image: cars10/elasticvue:latest
     ports:
-    - 127.0.0.1:19201:9200
+      - "127.0.0.1:8084:8080"
+    depends_on:
+      - "elasticsearch"
+
   app:
+    container_name: ai-challenge-app
     build:
       context: .
       dockerfile: Dockerfile
@@ -115,50 +133,36 @@ services:
       MILVUS_URI: http://standalone:19530
       MONGO_URI: mongodb://root:rootpass@mongodb:27017
       ELASTICSEARCH_URI: http://elasticsearch:9200
-      DATA_ROOT: /data
     depends_on:
-      standalone:
-        condition: service_healthy
-      mongodb:
-        condition: service_healthy
-      elasticsearch:
-        condition: service_healthy
-    volumes:
-    - ../..:/data:ro
-    profiles:
-    - tools
+      - "standalone"
+      - "mongodb"
+      - "elasticsearch"
+
   api:
+    container_name: ai-challenge-api
     build:
       context: .
       dockerfile: Dockerfile
-    command:
-    - uvicorn
-    - api.main:app
-    - --host
-    - 0.0.0.0
-    - --port
-    - '8000'
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       MILVUS_URI: http://standalone:19530
       MONGO_URI: mongodb://root:rootpass@mongodb:27017
       ELASTICSEARCH_URI: http://elasticsearch:9200
       API_KEY: ${API_KEY:-}
-      DATA_ROOT: /data
-    depends_on:
-      standalone:
-        condition: service_healthy
-      mongodb:
-        condition: service_healthy
-      elasticsearch:
-        condition: service_healthy
     ports:
-    - 127.0.0.1:8021:8000
-    volumes:
-    - ../..:/data:ro
-name: artiz-index
+      - "127.0.0.1:8021:8000"
+    depends_on:
+      - "standalone"
+      - "mongodb"
+      - "elasticsearch"
+
+networks:
+  default:
+    name: milvus
+
 volumes:
-  etcd_data: null
-  minio_data: null
-  milvus_data: null
-  mongo_data: null
-  es_data: null
+  etcd_data:
+  minio_data:
+  milvus_data:
+  mongo_data:
+  es_data:

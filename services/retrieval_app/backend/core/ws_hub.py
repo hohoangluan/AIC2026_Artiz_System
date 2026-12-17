@@ -1,5 +1,5 @@
 """Broadcast tối giản cho "ai đó vừa sửa giỏ hàng" — chỉ MỘT process uvicorn
-(main.py, xem AGENTS.md §3.4), nên một set kết nối trong bộ nhớ tiến trình là
+(main.py), nên một set kết nối trong bộ nhớ tiến trình là
 đủ, không cần Redis/pub-sub ngoài. Không phân biệt basket nào đổi — client
 nhận tin là tự `reloadAllBaskets()` lại toàn bộ, y hệt một lượt poll."""
 from typing import Set

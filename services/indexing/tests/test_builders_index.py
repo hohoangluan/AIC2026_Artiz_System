@@ -23,7 +23,7 @@ def test_build_es_doc():
     assert "content_all" not in doc
 
 def test_build_milvus_entity():
-    vec = [0.1] * 1152
+    vec = [0.1] * 1024
     ent = build_milvus_entity("v001_f0001", vec, scalars=KEYFRAME)
     assert ent["frame_id"] == "v001_f0001"
     assert ent["video_id"] == "v001"

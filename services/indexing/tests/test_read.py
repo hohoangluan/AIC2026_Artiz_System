@@ -48,7 +48,7 @@ def test_search_vector_returns_hit(cfg, reader_with_data):
     r = Reader.__new__(Reader)  # bypass __init__'s production-name check; point at _test stores directly
     r.mv, r.es, r.data_root = mv, es, cfg.data_root
 
-    hits = r.search_vector("siglip2", vec.tolist(), top_k=5)
+    hits = r.search_vector("beit3", vec.tolist(), top_k=5)
 
     assert len(hits) == 1
     hit = hits[0]
@@ -66,7 +66,7 @@ def test_search_vector_empty_for_unseen_video(cfg, reader_with_data):
     r = Reader.__new__(Reader)
     r.mv, r.es, r.data_root = mv, es, cfg.data_root
 
-    hits = r.search_vector("siglip2", vec.tolist(), top_k=5, video_ids=["v999_never_ingested"])
+    hits = r.search_vector("beit3", vec.tolist(), top_k=5, video_ids=["v999_never_ingested"])
 
     assert hits == []
 
@@ -78,9 +78,9 @@ def test_search_vector_min_score_filters_by_cosine_similarity(cfg, reader_with_d
     r.mv, r.es, r.data_root = mv, es, cfg.data_root
 
     # vec so với chính nó -> cosine ~1.0, luôn qua ngưỡng thấp
-    assert len(r.search_vector("siglip2", vec.tolist(), top_k=5, min_score=0.5)) == 1
+    assert len(r.search_vector("beit3", vec.tolist(), top_k=5, min_score=0.5)) == 1
     # ngưỡng cao hơn cosine tối đa lý thuyết (1.0) -> rỗng
-    assert r.search_vector("siglip2", vec.tolist(), top_k=5, min_score=1.5) == []
+    assert r.search_vector("beit3", vec.tolist(), top_k=5, min_score=1.5) == []
 
 
 @pytest.mark.integration
@@ -226,7 +226,7 @@ def test_get_frames_absolutizes_path_and_preserves_order(cfg, clean_mongo):
     for i, kfid in enumerate(["v001_f0001", "v001_f0002"], start=1):
         w.upsert_frame({"video_id": "v001", "keyframe_id": kfid, "shot_id": "v001_000007",
                            "frame_idx": 1500 + i, "timestamp_ms": 60000 + i,
-                           "image_path": f"offline/02_keyframe_extraction/x/{kfid}.jpg"})
+                           "image_path": f"layer_2/x/{kfid}.jpg"})
 
     r = Reader.__new__(Reader)
     r.mongo, r.data_root = clean_mongo, "/data"
@@ -234,7 +234,7 @@ def test_get_frames_absolutizes_path_and_preserves_order(cfg, clean_mongo):
     result = r.get_frames(["v001_f0002", "v001_f0001", "v001_f0002"])
 
     assert [d["keyframe_id"] for d in result] == ["v001_f0002", "v001_f0001", "v001_f0002"]
-    assert result[0]["image_path"] == "/data/offline/02_keyframe_extraction/x/v001_f0002.jpg"
+    assert result[0]["image_path"] == "/data/layer_2/x/v001_f0002.jpg"
 
 
 @pytest.mark.integration

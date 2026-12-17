@@ -15,7 +15,7 @@ from typing import List
 import numpy as np
 
 from config import settings
-from core.models.base import Encoder, l2_normalize
+from core.models.base import Encoder, l2_normalize, on_gpu_thread
 
 
 class SigLIPEncoder(Encoder):
@@ -61,6 +61,10 @@ class SigLIPEncoder(Encoder):
         self.loaded_at = time.time()
         self.last_used_at = None
         self.calls = 0
+        # Lượt chạy đầu của CUDA (khởi tạo cuBLAS/kernel) chậm hơn hẳn — trả trước
+        # lúc nạp thay vì bắt lượt tìm đầu tiên của người dùng chịu.
+        self.encode_text(["warmup"])
+        self.calls, self.last_used_at = 0, None
 
     def status(self) -> dict:
         """Ai đang giữ card nào, giữ bao nhiêu, đã dùng vào việc gì. Xem /health.
@@ -78,11 +82,14 @@ class SigLIPEncoder(Encoder):
             "last_used_at": round(self.last_used_at) if self.last_used_at else None,
         }
 
+    @on_gpu_thread
     def encode_text(self, texts: List[str]) -> np.ndarray:
         # padding="max_length" + max_length=64 là bắt buộc với SigLIP: model được
         # huấn luyện với độ dài cố định, dùng padding động sẽ ra vector khác.
+        # lower(): SigLIP2 huấn luyện trên text viết thường — đo 2026-09-23 (120
+        # câu, 8,6k frame) R@5 64,2 → 69,2 với câu đầy đủ, không đổi với câu gõ vội.
         batch = self.tokenizer(
-            texts, padding="max_length", max_length=64, truncation=True, return_tensors="pt"
+            [t.lower() for t in texts], padding="max_length", max_length=64, truncation=True, return_tensors="pt"
         ).to(self.device)
         with self._torch.inference_mode():
             feats = self.model.get_text_features(**batch)
@@ -90,6 +97,7 @@ class SigLIPEncoder(Encoder):
         self.last_used_at = time.time()
         return l2_normalize(feats.float().cpu().numpy())
 
+    @on_gpu_thread
     def encode_image(self, images: List) -> np.ndarray:
         from transformers import AutoImageProcessor
 

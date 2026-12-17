@@ -1,23 +1,25 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import Hls from 'hls.js'
 
 import {
   api,
   frameToTime,
+  secToTime,
   KNOWN_USERS,
   loadUser,
   saveUser,
-  withTaskSuffix,
   type BasketCandidate,
-  type BasketItem,
+  type BasketChain,
   type Chain,
+  type DresSubmitReport,
+  type Exclusion,
   type Filters,
   type FrameRef,
   type TaskKind,
   type Verdict,
 } from './api'
-import { BoltIcon, CartIcon, CheckIcon, FilmIcon, MicIcon, PencilIcon, RocketIcon, SearchIcon, SparkleIcon, StopIcon, XIcon } from './icons'
-import Round1Panel from './Round1Panel'
+import { ASR_MODES, ASR_LABELS, comparisonRanges, columnForIndex, neighboringFrame, PendingSubmissions, type AsrMode } from './asrComparison'
+import type { CompareResponse } from './api'
+import { BoltIcon, CheckIcon, FilmIcon, ImageIcon, MicIcon, PencilIcon, RocketIcon, SearchIcon, SparkleIcon, StopIcon, TrashIcon, XIcon } from './icons'
 
 /** Bấm ⚡ hai lần lên cùng frame không thêm hai dòng — cùng khoá dùng cho
  *  `.selected` (kis/qa) và Set/Map. */
@@ -91,7 +93,17 @@ type Row = {
   // (`L26_V001`) HOẶC nhãn của một TẬP (`VIDEO_SETS[i].label`) — tập chỉ được
   // trải ra thành video_id ở `expandVideoIds()` lúc dựng payload.
   videoIds: string[]
+  // Ảnh mẫu (kéo-thả một frame vào giai đoạn) — vế thêm cho nhánh milvus,
+  // bình đẳng với các câu chữ (xem core/retrieval.py::search). Kéo tiếp một
+  // ảnh khác vào cùng giai đoạn thì NỐI ĐUÔI (nhiều ảnh mẫu cùng lúc), không
+  // thay thế — giống cách "+ " thêm câu gợi ý chứ không xoá câu cũ.
+  imageRefs: ImageQueryRef[]
 }
+
+/** Chỉ 2 trường backend thật sự cần cho ảnh mẫu (`video.get_jpeg`) — không
+ *  dùng `FrameRef` đầy đủ vì nguồn kéo có thể là `BasketCandidate` (giỏ)
+ *  vốn không có `keyframe_id`/`shot_id`/`timestamp_ms`. */
+type ImageQueryRef = { video_id: string; frame_idx: number }
 
 const emptyLine = (): QueryLine => ({ text: '', variants: [], loading: false })
 
@@ -100,6 +112,7 @@ const emptyRow = (): Row => ({
   ocr: '',
   asr: '',
   videoIds: [],
+  imageRefs: [],
 })
 
 /** Các câu đem đi tìm của một giai đoạn, luôn là thứ đang hiện trong các ô.
@@ -117,26 +130,37 @@ const rowQueries = (r: Row) => r.lines.map((l) => l.text.trim()).filter(Boolean)
 /** Dòng có gì để tìm: chữ để encode, hoặc ít nhất một bộ lọc — chỉ lọc không
  *  chữ vẫn hợp lệ (backend lấy thẳng từ tập khoá ES, xem core/retrieval.py). */
 const rowHasContent = (r: Row) =>
-  rowQueries(r).length > 0 || !!r.ocr.trim() || !!r.asr.trim() || r.videoIds.length > 0
+  rowQueries(r).length > 0 ||
+  !!r.ocr.trim() ||
+  !!r.asr.trim() ||
+  r.videoIds.length > 0 ||
+  r.imageRefs.length > 0
 
-/** Các TẬP video của batch1, gộp theo chủ đề. Tên chủ đề KHÔNG có trong DB
- *  (`GET /videos` chỉ trả `L21_V001`…) nên phải chép cứng ở đây — nhưng SỰ TỒN
- *  TẠI của một tập vẫn do dữ liệu quyết định, xem `videoSetOptions`: tập nào
- *  chưa ingest video nào thì không hiện trong ô chọn.
+/** Các TẬP video (HCMAI24: L01–L12 batch1, L13–L24 batch2), gộp theo chủ đề.
+ *  Tên chủ đề KHÔNG có trong DB (`GET /videos` chỉ trả `L21_V001`…) nên phải
+ *  chép cứng ở đây — nhưng SỰ TỒN TẠI của một tập vẫn do dữ liệu quyết định, xem
+ *  `videoOptions`: tập nào chưa ingest video nào thì không hiện trong ô chọn.
  *
  *  `label` chính là giá trị lưu trong `Row.videoIds` (ObjectPicker lưu đúng
  *  chuỗi nó hiển thị) — nên nó vừa là nhãn vừa là khoá tra ngược ở
  *  `expandVideoIds`. Không cần parse gì từ chuỗi hiển thị. */
-const VIDEO_SETS: { label: string; prefixes: string[] }[] = [
-  { label: 'bản tin (L21, L22)', prefixes: ['L21', 'L22'] },
-  { label: 'đua xe đạp (L23)', prefixes: ['L23'] },
-  { label: 'lân (L24)', prefixes: ['L24'] },
-  { label: 'bài giảng (L25)', prefixes: ['L25'] },
-  { label: 'nấu ăn (L26)', prefixes: ['L26'] },
-  { label: 'du lịch (L27)', prefixes: ['L27'] },
-  { label: 'vlog nhà thơ Trương Chí Hùng (L28)', prefixes: ['L28'] },
-  { label: 'đôi mắt Mekong (L29)', prefixes: ['L29'] },
-  { label: 'cuộc thi năng lượng tích cực (L30)', prefixes: ['L30'] },
+// L01–L22 là cùng chương trình "60 giây" HTV, mỗi tháng hai tập từ 10/2023 (theo
+// ngày tháng đọc trong ASR). Nhãn theo khuôn `mã · tên · nội dung`: mã đứng đầu
+// để quét danh sách, tháng/năm là chỗ khác nhau giữa các tập. Thứ tự: nhóm lớn,
+// các cụm tháng (▣), rồi từng tập.
+const L = (n: number) => `L${String(n).padStart(2, '0')}`
+const monthPairs = Array.from({ length: 11 }, (_, k) => {
+  const m = 9 + k
+  return { a: L(2 * k + 1), b: L(2 * k + 2), when: `tháng ${(m % 12) + 1}/${2023 + Math.floor(m / 12)}` }
+})
+const VIDEO_SETS: { label: string; re: RegExp }[] = [
+  { label: '▣ L01–L22 · 60 Giây HTV · tất cả', re: /^L(0\d|1\d|2[0-2])_/ },
+  ...monthPairs.map(({ a, b, when }) => ({ label: `▣ ${a}–${b} · 60 Giây HTV · ${when}`, re: new RegExp(`^(${a}|${b})_`) })),
+  ...monthPairs.flatMap(({ a, b, when }) =>
+    [a, b].map((c) => ({ label: `${c} · 60 Giây HTV · ${when}`, re: new RegExp(`^${c}_`) })),
+  ),
+  { label: 'L23 · Đua xe đạp', re: /^L23_/ },
+  { label: 'L24 · Múa lân múa rồng', re: /^L24_/ },
 ]
 
 /** Đổi lựa chọn của ô Video thành danh sách video_id phẳng mà backend hiểu.
@@ -148,7 +172,7 @@ const VIDEO_SETS: { label: string; prefixes: string[] }[] = [
 function expandVideoIds(selected: string[], all: string[]): string[] {
   const out = selected.flatMap((s) => {
     const set = VIDEO_SETS.find((v) => v.label === s)
-    return set ? all.filter((v) => set.prefixes.some((p) => v.startsWith(p + '_'))) : [s]
+    return set ? all.filter((v) => set.re.test(v)) : [s]
   })
   return Array.from(new Set(out))
 }
@@ -182,6 +206,12 @@ function mergeText(vals: string[]): string {
   }
   return out.join(' ')
 }
+
+/** Mọi câu mô tả (câu chính + gợi ý) của các giai đoạn — chữ để tô trong caption. */
+const rowsQueryText = (rs: Row[]) => mergeText(rs.flatMap((r) => r.lines.map((l) => l.text)))
+
+// Từ nối quá phổ biến: tô hết trong caption dài thì loãng, không chỉ ra được chỗ khớp thật.
+const CAPTION_STOP = new Set(['có', 'và', 'của', 'là', 'ở', 'trong', 'một', 'những', 'các', 'với', 'cho', 'được', 'đang'])
 
 /** Bỏ dấu tiếng Việt, giữ nguyên độ dài chuỗi (mỗi ký tự gốc luôn decompose
  *  qua NFD thành đúng một base char + N dấu phụ, nên strip dấu phụ không đổi
@@ -252,6 +282,8 @@ const noAccent = (s: string) =>
     .replace(/Đ/g, 'D')
     .toLowerCase()
 
+const spaced = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+
 // ── Ô chọn Object kiểu autocomplete ──────────────────────────────────────
 // Hơn 60 tag nên bày hết ra chip là ngập màn hình; ở đây chỉ xổ danh sách khi
 // focus và lọc dần theo chữ gõ vào.
@@ -282,7 +314,7 @@ function ObjectPicker({
   const matches = useMemo(() => {
     const q = noAccent(text.trim())
     return classes
-      .filter((c) => !selected.includes(c) && (!q || noAccent(c).includes(q)))
+      .filter((c) => !selected.includes(c) && (!q || noAccent(spaced(c)).includes(noAccent(spaced(q)))))
       .slice(0, 50)
   }, [text, classes, selected])
 
@@ -302,6 +334,7 @@ function ObjectPicker({
     onChange([...selected, c])
     setText('')
     setCursor(0)
+    setOpen(false)
   }
 
   return (
@@ -498,17 +531,21 @@ function FrameImage({
   frame,
   alt,
   priority = false,
+  remote = false,
 }: {
   frame: FrameRef
   alt: string
   priority?: boolean
+  // Frame gốc không phải keyframe (neighbors) đi API_BASE, keyframe đi MEDIA_BASE.
+  remote?: boolean
 }) {
+  const url = remote ? api.frameUrl : api.imageUrl
   return (
     <img
       className="result-image"
       loading={priority ? 'eager' : 'lazy'}
       fetchPriority={priority ? 'high' : 'auto'}
-      src={api.imageUrl(frame.video_id, frame.frame_idx, GRID_THUMB_WIDTH)}
+      src={url(frame.video_id, frame.frame_idx, GRID_THUMB_WIDTH)}
       alt={alt}
     />
   )
@@ -522,8 +559,8 @@ function FrameImage({
  *  thật. */
 function SubmittedTag() {
   return (
-    <span className="submitted-tag" title="Đã nộp lên DRES">
-      ✅ đã nộp
+    <span className="submitted-tag" title="Submitted to DRES">
+      <CheckIcon /> sent
     </span>
   )
 }
@@ -537,18 +574,6 @@ const VERDICT_BADGE: Record<Verdict['verdict'], { icon: string; cls: string; lab
   PARTIALLY_CORRECT: { icon: '◐', cls: 'verdict-partial', label: 'PARTIALLY_CORRECT' },
   INDETERMINATE: { icon: '⏳', cls: 'verdict-pending', label: 'INDETERMINATE' },
   UNDECIDABLE: { icon: '⏳', cls: 'verdict-pending', label: 'UNDECIDABLE' },
-}
-
-/** Nhãn nhỏ trên góc một card đã có phán quyết DRES — chỉ đúng frame đã NỘP,
- *  không lan sang video/frame khác (theo yêu cầu người dùng: video có thể
- *  không liên hệ, chỉ khoảng frame mới quyết định đúng/sai của KIS). */
-function VerdictTag({ v }: { v: Verdict }) {
-  const b = VERDICT_BADGE[v.verdict]
-  return (
-    <span className={`verdict-tag ${b.cls}`} title={`${b.label} — nộp bởi ${v.user}`}>
-      {b.icon} {b.label}
-    </span>
-  )
 }
 
 /** Nút 🔍 phóng to một ảnh — góc TRÁI trên, bên phải dành cho nút chọn. */
@@ -595,8 +620,8 @@ function SelectButton({
 
 /** Nút 🚀 nộp nhanh — nộp thẳng frame này lên DRES, KHÔNG qua giỏ (đường tắt
  *  cạnh ⚡ Chọn). Q&A cần answer nên bấm chỉ MỞ ô nhập tại chỗ; Enter mới thật
- *  sự gửi. Ẩn ở TRAKE — một frame lẻ không nói được nó thuộc giai đoạn nào,
- *  giống lý do ⚡ cũng ẩn ở đó. */
+ *  sự gửi. TRAKE nộp thẳng frame lẻ thành `TR-<video>-<frame>` (các giai đoạn
+ *  sau để trống, xem `directSubmit`). */
 function QuickSubmitButton({
   task,
   onSubmit,
@@ -607,8 +632,6 @@ function QuickSubmitButton({
   const [answering, setAnswering] = useState(false)
   const [answer, setAnswer] = useState('')
   const [done, setDone] = useState(false)
-
-  if (task === 'trake') return null
 
   if (answering) {
     return (
@@ -662,15 +685,19 @@ function QuickSubmitButton({
 function ZoomView({
   videoId,
   frameIdx,
+  remote = false,
   onClose,
   onSelect,
   task,
   onDirectSubmit,
   ocrQuery,
   asrQuery,
+  captionQuery,
+  onUseAsImageQuery,
 }: {
   videoId: string
   frameIdx: number
+  remote?: boolean
   onClose: () => void
   onSelect?: () => void
   // task/onDirectSubmit cùng có mặt thì mới hiện nút 🚀 nộp nhanh — ShotViewer
@@ -682,9 +709,15 @@ function ZoomView({
   // chainCard, hoặc gộp mọi dòng đang nhập khi mở từ ShotViewer (spec §8.1).
   ocrQuery?: string
   asrQuery?: string
+  captionQuery?: string
+  // Dùng đúng frame đang soi làm ảnh mẫu tìm-bằng-ảnh, ghi vào giai đoạn đang
+  // active — mở đường dùng keyframe đang xem trong ShotViewer/team-strip mà
+  // không cần kéo-thả tay. Không truyền = không hiện nút (ShotViewer thuần
+  // soi ảnh, xem lý do ở task/onDirectSubmit ngay trên).
+  onUseAsImageQuery?: () => void
 }) {
   // null = đang tải, 'error' = fetch lỗi (thường là 404 — frame không phải
-  // keyframe nên không có trong Mongo `frames`, xem AGENTS.md §3.3), object =
+  // keyframe nên không có trong Mongo `frames`), object =
   // đã tải xong. 'error' và transcript rỗng đi chung một nhánh hiển thị.
   const [info, setInfo] = useState<Awaited<ReturnType<typeof api.frameInfo>> | null | 'error'>(null)
 
@@ -711,7 +744,7 @@ function ZoomView({
     <div className="zoom-backdrop" onClick={onClose}>
       <figure className="zoom-sheet" onClick={(e) => e.stopPropagation()}>
         <div className="zoom-main">
-          <img src={api.imageUrl(videoId, frameIdx)} alt={`frame ${frameIdx}`} />
+          <img src={(remote ? api.frameUrl : api.imageUrl)(videoId, frameIdx)} alt={`frame ${frameIdx}`} />
           <div className="zoom-actions">
             {onSelect && (
               <button className="select-button quick-submit" onClick={onSelect}>
@@ -720,6 +753,12 @@ function ZoomView({
               </button>
             )}
             {task && onDirectSubmit && <QuickSubmitButton task={task} onSubmit={onDirectSubmit} />}
+            {onUseAsImageQuery && (
+              <button className="select-button quick-submit" onClick={onUseAsImageQuery}>
+                <ImageIcon />
+                <b>Use as image query</b>
+              </button>
+            )}
             <button className="zoom-close" onClick={onClose}>
               Close <kbd>Esc</kbd>
             </button>
@@ -727,11 +766,26 @@ function ZoomView({
         </div>
         <aside className="zoom-asr">
           <section className="zoom-text-block">
+            <h4>Caption</h4>
+            {info === 'error' || (info && !info.caption) ? (
+              <em>No caption for this frame</em>
+            ) : (
+              <p>
+                {info
+                  ? highlightMatch(
+                      info.caption.split(/\n+Từ khóa:/)[0],
+                      (captionQuery || '').split(/\s+/).filter((w) => !CAPTION_STOP.has(w.toLowerCase())).join(' '),
+                    )
+                  : ''}
+              </p>
+            )}
+          </section>
+          <section className="zoom-text-block">
             <h4>OCR</h4>
             {info === 'error' || (info && !info.ocr_api && !info.ocr_text) ? (
               <em>No OCR for this moment</em>
             ) : (
-              <p>{info ? highlightMatch(info.ocr_api || info.ocr_text, ocrQuery || '') : ''}</p>
+              <p>{info ? highlightMatch(info.ocr_text || info.ocr_api, ocrQuery || '') : ''}</p>
             )}
           </section>
           <section className="zoom-text-block">
@@ -777,6 +831,194 @@ function useKeepScroll(deps: unknown[]) {
   }, deps)
 }
 
+// ── Trình phát video ─────────────────────────────────────────────────────
+
+const SCREEN_SKIP = 5
+
+/** "Show video": mp4 gốc phát mượt, có tiếng, chiếm trọn vùng soi. Điều khiển
+ *  kiểu YouTube trên khung hình: giữa = phát/dừng, 1/3 trái/phải = lùi/tiến
+ *  `SCREEN_SKIP` frame, giữ chuột thì lướt liên tục. Mọi lần tua đặt
+ *  currentTime vào GIỮA frame (+0,5/fps) để `floor` không rơi sang frame kề —
+ *  frame chốt luôn là `floor(currentTime·fps)`. */
+function VideoPlayer({
+  frame,
+  startIdx,
+  fps,
+  onPick,
+  task,
+  onQuickSubmit,
+}: {
+  frame: FrameRef
+  startIdx: number
+  fps: number
+  onPick: (frameIdx: number) => void
+  task?: TaskKind
+  onQuickSubmit?: (f: FrameRef, answer?: string) => void
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const rate = fps || 25
+  const [cur, setCur] = useState(startIdx)
+  const [duration, setDuration] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const [speed, setSpeed] = useState(1)
+  const [picked, setPicked] = useState(false)
+  const [skipDir, setSkipDir] = useState(0)
+
+  const currentFrame = () => Math.floor((videoRef.current?.currentTime ?? 0) * rate + 1e-6)
+
+  const seekTo = (idx: number) => {
+    const v = videoRef.current
+    if (!v) return
+    const last = duration ? Math.floor(duration * rate) - 1 : idx
+    const f = Math.max(0, Math.min(last, idx))
+    v.currentTime = (f + 0.5) / rate
+    setCur(f)
+  }
+
+  useEffect(() => seekTo(startIdx), [startIdx])
+  useEffect(() => {
+    const v = videoRef.current
+    if (!v) return
+    v.src = api.videoUrl(frame.video_id)
+    v.addEventListener('loadedmetadata', () => (v.currentTime = (startIdx + 0.5) / rate), { once: true })
+    v.play().catch(() => {})
+  }, [frame.video_id])
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = speed
+  }, [speed])
+  useEffect(() => {
+    if (!playing) return
+    let raf = 0
+    const tick = () => {
+      setCur(currentFrame())
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [playing])
+
+  const toggle = () => {
+    const v = videoRef.current
+    if (v) v.paused ? v.play().catch(() => {}) : v.pause()
+  }
+  const skip = (dir: number) => {
+    videoRef.current?.pause()
+    seekTo(currentFrame() + dir * SCREEN_SKIP)
+  }
+  const freeze = () => {
+    videoRef.current?.pause()
+    const f = currentFrame()
+    setCur(f)
+    return f
+  }
+
+  const holdTimers = useRef<number[]>([])
+  const stopHold = () => {
+    setSkipDir(0)
+    holdTimers.current.forEach((t) => window.clearTimeout(t))
+    holdTimers.current = []
+  }
+  useEffect(() => stopHold, [])
+
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement).tagName === 'INPUT') return
+      if (e.key === 'ArrowLeft') skip(-1)
+      else if (e.key === 'ArrowRight') skip(1)
+      else if (e.key === ' ') toggle()
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  })
+
+  return (
+    <div className="video-player">
+      <div
+        className="video-player-screen"
+        onPointerDown={(e) => {
+          const box = e.currentTarget.getBoundingClientRect()
+          const x = (e.clientX - box.left) / box.width
+          if (x > 1 / 3 && x < 2 / 3) return toggle()
+          const dir = x <= 1 / 3 ? -1 : 1
+          stopHold()
+          skip(dir)
+          setSkipDir(dir)
+          holdTimers.current.push(
+            window.setTimeout(() => {
+              const step = () => {
+                skip(dir)
+                holdTimers.current.push(window.setTimeout(step, 120))
+              }
+              step()
+            }, 400),
+          )
+        }}
+        onPointerUp={stopHold}
+        onPointerLeave={stopHold}
+        title={`Click: play/pause · left/right third: back/forward ${SCREEN_SKIP} frames · hold to scrub`}
+      >
+        <video
+          ref={videoRef}
+          poster={api.frameUrl(frame.video_id, startIdx, GRID_THUMB_WIDTH)}
+          preload="auto"
+          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+          onPlay={() => setPlaying(true)}
+          onPause={() => {
+            setPlaying(false)
+            setCur(currentFrame())
+          }}
+          onSeeked={() => setCur(currentFrame())}
+          onEnded={() => setPlaying(false)}
+        />
+        <span className={`frame-player-zone left ${skipDir < 0 ? 'on' : ''}`}>⏪ {SCREEN_SKIP}</span>
+        <span className={`frame-player-zone right ${skipDir > 0 ? 'on' : ''}`}>{SCREEN_SKIP} ⏩</span>
+      </div>
+      <input
+        type="range"
+        min={0}
+        max={Math.max(0, Math.floor(duration * rate) - 1)}
+        value={cur}
+        onChange={(e) => seekTo(+e.target.value)}
+        aria-label="Seek"
+      />
+      <div className="frame-player-controls">
+        <button className="view-shot" onClick={toggle} title="Play/pause (Space)">
+          {playing ? '⏸' : '▶'}
+        </button>
+        <select value={speed} onChange={(e) => setSpeed(+e.target.value)} title="Playback speed">
+          {[0.25, 0.5, 1, 1.5, 2].map((s) => (
+            <option key={s} value={s}>
+              {s}×
+            </option>
+          ))}
+        </select>
+        <small>
+          {frame.video_id} · {frameToTime(Math.floor(duration * rate), rate)}
+        </small>
+        <span className="frame-player-actions">
+          <span className="frame-player-hud">
+            {frameToTime(cur, rate)} · frame {cur}
+          </span>
+          <SelectButton
+            done={picked}
+            title="Add the frame currently shown to the basket"
+            onSelect={() => {
+              onPick(freeze())
+              setPicked(true)
+              window.setTimeout(() => setPicked(false), 1500)
+            }}
+          />
+          {task && onQuickSubmit && (
+            <QuickSubmitButton task={task} onSubmit={(answer) => onQuickSubmit({ ...frame, frame_idx: freeze() }, answer)} />
+          )}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 // ── Trang soi frame ──────────────────────────────────────────────────────
 
 function ShotViewer({
@@ -787,6 +1029,8 @@ function ShotViewer({
   onQuickSubmit,
   ocrQuery,
   asrQuery,
+  captionQuery,
+  dragProps,
 }: {
   frame: FrameRef
   onClose: () => void
@@ -801,6 +1045,11 @@ function ShotViewer({
   // do quanh video, đã rời khỏi ngữ cảnh một giai đoạn cụ thể (spec §8.1).
   ocrQuery?: string
   asrQuery?: string
+  captionQuery?: string
+  // Kéo-thả tìm bằng ảnh: `App` giữ state `draggingFrame` (để bật ô thả nổi ở
+  // trang này, xem `.image-drop-fallback`) nên hàm dựng props kéo phải đến từ
+  // NGOÀI — ShotViewer là component riêng, không có closure của App.
+  dragProps?: (f: FrameRef) => React.HTMLAttributes<HTMLElement>
 }) {
   // Hai mức soi: 'keyframes' là tổng quan MỌI keyframe của cả video — LUÔN mở
   // ở mức này trước, dù bấm từ kết quả tìm kiếm, từ một mắt xích trong chain
@@ -819,7 +1068,7 @@ function ShotViewer({
   const [totalFrames, setTotalFrames] = useState<number | null>(null)
   const [fps, setFps] = useState(25)
   const [focused, setFocused] = useState(0)
-  const [step, setStep] = useState(10)
+  const [step, setStep] = useState(5)
   // Số frame tải VỀ SAU/TRƯỚC center, tính bằng "số ảnh" chứ không phải đơn vị
   // frame_idx — hai nút "Tải thêm 100" (trước/sau) chỉ nới đúng một trong hai.
   const [afterCount, setAfterCount] = useState(100)
@@ -831,16 +1080,9 @@ function ShotViewer({
   // nhìn ảnh, còn tải/giải mã mp4 là việc nặng chỉ nên trả giá khi thật sự cần.
   // Bấm "🎬 Xem video" mới gắn thẻ <video> vào cây DOM.
   const [showVideo, setShowVideo] = useState(false)
-  const videoRef = useRef<HTMLVideoElement>(null)
   // Vị trí cuộn của lưới keyframe, giữ qua lượt đi xuống mức 'neighbors' rồi
   // quay lại — đổi `view` là unmount cả lưới, trình duyệt tự đưa về đầu trang.
   const kfScroll = useRef(0)
-  // src cố định theo video_id — đổi src mỗi lần đổi focus buộc trình duyệt tải
-  // lại nguyên file mp4 (đo được đây là nguyên nhân chính gây lag khi soi frame).
-  // Đổi khoảnh khắc bằng cách seek currentTime thay vì đổi src: cùng một kết nối
-  // Range nên chỉ tải thêm vài chục KB thay vì tải lại từ đầu.
-  const videoSrc = useMemo(() => api.videoUrl(frame.video_id, frame.frame_idx / 25), [frame.video_id])
-
   // Tổng quan keyframe cả video — tải một lần, KHÔNG phụ thuộc center/step.
   // Ảnh keyframe đọc thẳng từ đĩa (xem routers/inspect.py::keyframes) nên nhẹ
   // hơn nhiều so với /neighbors (có thể phải decode mp4).
@@ -880,9 +1122,17 @@ function ShotViewer({
     if (view === 'keyframes') window.scrollTo(0, kfScroll.current)
   }, [view])
 
-  // Bật/tắt video đổi số cột của lưới -> trang ngắn/dài lại. Giữ nguyên chỗ
-  // đang xem thay vì để trình duyệt kéo về đầu.
-  useKeepScroll([showVideo])
+  // Bật video ẩn lưới (`.video-only`) nên trang ngắn lại và trình duyệt kẹp
+  // scrollY về 0. Chụp vị trí ĐỒNG BỘ lúc bấm Show video rồi trả lại khi Hide.
+  // Không dùng useKeepScroll: lúc lưới bị ẩn, listener của nó sẽ ghi chính số 0
+  // đó đè lên vị trí cần giữ.
+  const gridScrollBeforeVideoRef = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    if (!showVideo && gridScrollBeforeVideoRef.current != null) {
+      window.scrollTo(0, gridScrollBeforeVideoRef.current)
+      gridScrollBeforeVideoRef.current = null
+    }
+  }, [showVideo])
 
   // "Tải thêm" chỉ nới `afterCount`/`beforeCount`, không đổi center/step —
   // giữ đúng frame đang focus thay vì giật ngược về giữa lưới mỗi lần bấm.
@@ -978,12 +1228,25 @@ function ShotViewer({
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       const cols = window.innerWidth >= 1800 ? 6 : window.innerWidth >= 1180 ? 5 : 4
-      // Đang phóng to thì Esc chỉ đóng ảnh phóng. Ở mức 'neighbors' thì Esc lùi
+      // Đang phóng to thì Esc chỉ đóng ảnh phóng, rồi tới đóng video. Ở mức 'neighbors' thì Esc lùi
       // về mức 'keyframes' trước, bấm Esc lần nữa (hoặc Quay lại) mới thoát hẳn.
       if (e.key === 'Escape') {
         if (zoomed !== null) setZoomed(null)
+        else if (showVideo) setShowVideo(false)
         else if (view === 'neighbors') setView('keyframes')
         else onClose()
+        e.preventDefault()
+        return
+      }
+      // Video đang mở thì phím mũi tên/Space/Enter thuộc về trình phát.
+      if (showVideo) return
+      if (zoomed !== null && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const list = view === 'keyframes' ? keyframes : neighbors
+        const j = list.findIndex((f) => f.frame_idx === zoomed) + (e.key === 'ArrowLeft' ? -1 : 1)
+        if (list[j]) {
+          setZoomed(list[j].frame_idx)
+          ;(view === 'keyframes' ? setKfFocused : setFocused)(j)
+        }
         e.preventDefault()
         return
       }
@@ -1008,7 +1271,7 @@ function ShotViewer({
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
-  }, [view, focused, neighbors.length, kfFocused, keyframes, enterNeighbors, onClose, submit, zoomed])
+  }, [view, focused, neighbors.length, kfFocused, keyframes, enterNeighbors, onClose, submit, zoomed, showVideo])
 
   // Lưới neighbors vừa nạp xong -> đưa frame tâm ra GIỮA màn hình.
   //
@@ -1061,70 +1324,31 @@ function ShotViewer({
     document.getElementById(`kf-frame-${kfFocused}`)?.scrollIntoView({ block: 'nearest' })
   }, [kfFocused])
 
-  // Nạp nguồn video khi thẻ <video> gắn vào DOM (bấm "Xem video") hoặc đổi
-  // video_id. HLS (bộ build sẵn) ưu tiên vì trình duyệt chỉ tải segment quanh
-  // vị trí đang xem; hls.js cho trình duyệt không hỗ trợ HLS gốc (Chrome/
-  // Firefox), Safari dùng thẳng vì đã hỗ trợ native. Video chưa có trong bộ
-  // HLS (hls.js báo lỗi fatal ngay ở manifest) thì lùi về mp4 nguyên file cũ.
-  useEffect(() => {
-    const el = videoRef.current
-    if (!showVideo || !el) return
-    const hlsSrc = api.hlsUrl(frame.video_id)
-    let hls: Hls | null = null
-    if (Hls.isSupported()) {
-      hls = new Hls()
-      hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (data.fatal) {
-          hls?.destroy()
-          hls = null
-          el.src = videoSrc
-        }
-      })
-      hls.loadSource(hlsSrc)
-      hls.attachMedia(el)
-    } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
-      el.src = hlsSrc
-    } else {
-      el.src = videoSrc
-    }
-    return () => {
-      hls?.destroy()
-    }
-  }, [showVideo, frame.video_id, videoSrc])
-
-  // Tua tới đúng khoảnh khắc đang xem. Chạy cả lúc vừa bấm "Xem video" (thẻ
-  // <video> mới gắn vào) lẫn mỗi lần đổi frame đang chọn.
-  useEffect(() => {
-    const el = videoRef.current
-    if (!showVideo || !el) return
-    const idx = view === 'neighbors' ? neighbors[focused]?.frame_idx : keyframes[kfFocused]?.frame_idx
-    el.currentTime = (idx ?? center) / (fps || 25)
-  }, [showVideo, focused, neighbors, keyframes, kfFocused, fps, center, view])
-
-  // Nút 🎬: video là thứ phải tự bấm mới hiện, ở CẢ hai mức soi. Nó tua sẵn tới
-  // frame đang xem nên bấm xong là đúng khoảnh khắc, không phải tự dò.
+  // Nút 🎬: video là thứ phải tự bấm mới hiện, ở CẢ hai mức soi. Nó phát tiếp
+  // từ frame đang xem nên bấm xong là đúng khoảnh khắc, không phải tự dò.
   const videoToggle = (
     <button
       className={`video-toggle-btn ${showVideo ? 'view-shot' : ''}`}
-      onClick={() => setShowVideo((v) => !v)}
-      title="Open source video, seeked to the current frame"
+      onClick={() => {
+        if (!showVideo) gridScrollBeforeVideoRef.current = window.scrollY
+        setShowVideo((v) => !v)
+      }}
+      title="Play through the frames in this grid"
     >
       <FilmIcon /> {showVideo ? 'Hide video' : 'Show video'}
     </button>
   )
 
-  const videoAside = showVideo && (
-    <aside className="shot-video">
-      <video ref={videoRef} controls />
-      <small>
-        {frame.video_id} ·{' '}
-        {frameToTime(
-          (view === 'neighbors' ? neighbors[focused]?.frame_idx : keyframes[kfFocused]?.frame_idx) ??
-            center,
-          fps,
-        )}
-      </small>
-    </aside>
+  const currentIdx = (view === 'neighbors' ? neighbors[focused]?.frame_idx : keyframes[kfFocused]?.frame_idx) ?? center
+  const videoPlayer = showVideo && (
+    <VideoPlayer
+      frame={frame}
+      startIdx={currentIdx}
+      fps={fps}
+      onPick={pick}
+      task={task}
+      onQuickSubmit={onQuickSubmit}
+    />
   )
 
   return (
@@ -1145,8 +1369,8 @@ function ShotViewer({
             <div className="shot-head-actions">{videoToggle}</div>
           </header>
 
-          <div className={`shot-body ${showVideo ? '' : 'no-video'}`}>
-            {videoAside}
+          <div className={`shot-body no-video ${showVideo ? 'video-only' : ''}`}>
+            {videoPlayer}
             <div className="result-grid shot-result-grid">
               {keyframes.map((k, index) => {
                 const picked = sent.includes(k.frame_idx)
@@ -1163,12 +1387,13 @@ function ShotViewer({
                       enterNeighbors(k.frame_idx)
                     }}
                     title="Click to browse source frames around this keyframe"
+                    {...(dragProps ? dragProps({ ...frame, frame_idx: k.frame_idx }) : {})}
                   >
                     <ZoomButton onZoom={() => setZoomed(k.frame_idx)} />
                     <FrameImage frame={{ ...frame, frame_idx: k.frame_idx }} alt={`keyframe ${k.frame_idx}`} />
                     <div className="card-meta">
                       <b>{k.frame_idx}</b>
-                      <span>{frameToTime(k.frame_idx, fps)}</span>
+                      <span>{secToTime(k.time_s)}</span>
                     </div>
                     {/* Chốt thẳng keyframe này, khỏi phải xuống mức neighbors —
                         đúng keyframe đã là đáp án thì không cần nhích thêm. */}
@@ -1211,8 +1436,8 @@ function ShotViewer({
             </div>
           </header>
 
-          <div className={`shot-body ${showVideo ? '' : 'no-video'}`}>
-            {videoAside}
+          <div className={`shot-body no-video ${showVideo ? 'video-only' : ''}`}>
+            {videoPlayer}
 
             <div className="shot-result-col">
             {!reachedVideoStart && (
@@ -1233,15 +1458,17 @@ function ShotViewer({
                     tabIndex={0}
                     onClick={() => setFocused(index)}
                     title="Click to select this frame"
+                    {...(dragProps ? dragProps({ ...frame, frame_idx: n.frame_idx }) : {})}
                   >
                     <ZoomButton onZoom={() => setZoomed(n.frame_idx)} />
                     <FrameImage
                       frame={{ ...frame, frame_idx: n.frame_idx }}
                       alt={`frame ${n.frame_idx}`}
+                      remote
                     />
                     <div className="card-meta">
                       <b>{n.frame_idx}</b>
-                      <span>{frameToTime(n.frame_idx, fps)}</span>
+                      <span>{secToTime(n.time_s)}</span>
                     </div>
                     <div className="card-actions">
                       <SelectButton onSelect={() => submit(index)} done={submitted} />
@@ -1270,24 +1497,15 @@ function ShotViewer({
         <ZoomView
           videoId={frame.video_id}
           frameIdx={zoomed}
+          remote={view === 'neighbors'}
           onClose={() => setZoomed(null)}
           onSelect={() => pick(zoomed)}
           ocrQuery={ocrQuery}
           asrQuery={asrQuery}
+          captionQuery={captionQuery}
         />
       )}
     </>
-  )
-}
-
-// ── Icon mở panel Sơ tuyển (CSV) — giỏ DRES đã bỏ, xem team-strip ─────────
-
-function BasketTrigger({ label, open, onToggle }: { label: string; open: boolean; onToggle: () => void }) {
-  return (
-    <button className={`basket-trigger ${open ? 'active' : ''}`} onClick={onToggle} aria-label="Answer basket">
-      <CartIcon />
-      {label && <span className="basket-badge">{label}</span>}
-    </button>
   )
 }
 
@@ -1327,33 +1545,6 @@ export default function App() {
   // chứ không ảnh hưởng gì tới việc nộp.
   const basketKey = user
 
-  // ── Nộp Sơ Tuyển (CSV) ────────────────────────────────────────────────
-  // Trục ĐỘC LẬP với giỏ DRES: chỉ quyết định nút chọn trên lưới kết quả ghi
-  // vào đâu và panel hiện cái gì. Hai đường dữ liệu không giao nhau, nên gỡ
-  // tính năng chỉ cần xoá khối này + Round1Panel.tsx (xem spec 2026-08-20).
-  const [round1Mode, setRound1Mode] = useState(false)
-  const [round1Token, setRound1Token] = useState(0)
-
-  /** Thêm một frame (kis/qa) hoặc cả chuỗi (trake) vào CUỐI danh sách sơ tuyển
-   *  — rank do backend tự gán, UI không bao giờ tự tính thứ tự. */
-  const round1Add = async (row: {
-    video_id: string
-    frame_idx?: number
-    frame_ids?: number[]
-  }) => {
-    try {
-      const r = await api.round1.addRow(user, row)
-      setRound1Token((t) => t + 1)
-      flash(
-        r.duplicate
-          ? 'This row is already in the list'
-          : `Added — ${r.list.rows.length}/100 rows`,
-      )
-    } catch (e) {
-      flash(String(e))
-    }
-  }
-
   // Một dòng là tìm thường (không nhãn); nhiều dòng là chuỗi theo thứ tự
   // (mỗi dòng một "Giai đoạn").
   const [rows, setRows] = useState<Row[]>([emptyRow()])
@@ -1367,23 +1558,125 @@ export default function App() {
       ),
     )
 
+  /** Thêm một ảnh mẫu vào giai đoạn `i` — dedupe theo video_id:frame_idx
+   *  (thả cùng một frame hai lần không nhân đôi vế, giống `add_chain`/
+   *  `add_item` ở backend). Nối đuôi chứ không thay: kéo tiếp ảnh khác vào
+   *  cùng giai đoạn là thêm một vế nữa, không mất ảnh cũ. */
+  const addImageRefToRow = (i: number, f: ImageQueryRef) =>
+    setRows((cur) =>
+      cur.map((r, ri) => {
+        if (ri !== i) return r
+        if (r.imageRefs.some((x) => x.video_id === f.video_id && x.frame_idx === f.frame_idx)) {
+          return r
+        }
+        return { ...r, imageRefs: [...r.imageRefs, f] }
+      }),
+    )
+
+  const removeImageRefFromRow = (i: number, fi: number) =>
+    setRows((cur) =>
+      cur.map((r, ri) => (ri === i ? { ...r, imageRefs: r.imageRefs.filter((_, j) => j !== fi) } : r)),
+    )
+
+  /** Kéo-thả ảnh mẫu vào một giai đoạn: nguồn kéo là bất kỳ thumbnail nào
+   *  (lưới kết quả, team-strip) — gắn `application/x-frame` (JSON của
+   *  FrameRef) lên `dataTransfer`, đích thả đọc lại ở `.query-row`.
+   *  `draggingFrame` chỉ dùng để BẬT viền gợi ý trên các giai đoạn TRONG LÚC
+   *  đang kéo — không có khung "kéo vào đây" tĩnh nào cả (theo yêu cầu người
+   *  dùng), viền chỉ nổi lên khi có thao tác kéo thật đang diễn ra. */
+  const [draggingFrame, setDraggingFrame] = useState(false)
+  const [dragOverRow, setDragOverRow] = useState<number | null>(null)
+  const frameDragProps = (f: ImageQueryRef) => ({
+    draggable: true,
+    onDragStart: (e: React.DragEvent) => {
+      e.dataTransfer.setData('application/x-frame', JSON.stringify(f))
+      e.dataTransfer.effectAllowed = 'copy'
+      setDraggingFrame(true)
+    },
+    onDragEnd: () => {
+      setDraggingFrame(false)
+      setDragOverRow(null)
+    },
+  })
+
+  /** Ô loại trừ (intro/logo lặp giữa nhiều video) áp cho MỌI lượt tìm và mọi
+   *  giai đoạn, không thuộc về giai đoạn nào — nên giữ qua F5. */
+  const [excludeRefs, setExcludeRefs] = useState<ImageQueryRef[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('excludeRefs') || '[]')
+    } catch {
+      return []
+    }
+  })
+  const [exclusions, setExclusions] = useState<Record<string, Exclusion>>({})
+  const [excludePreview, setExcludePreview] = useState<string | null>(null)
+  const [dragOverExclude, setDragOverExclude] = useState(false)
+
   const [chains, setChains] = useState<Chain[]>([])
+  const [asrSelection, setAsrSelection] = useState<AsrMode | 'all'>('current')
+  const [responseMode, setResponseMode] = useState<AsrMode | 'all'>('current')
+  const [comparison, setComparison] = useState<CompareResponse | null>(null)
+  const [comparisonTranscripts, setComparisonTranscripts] = useState<Record<string, string>>({})
+  const requestGeneration = useRef(0)
+  const pendingMode = useRef<AsrMode | 'all'>('current')
+  const columnRanges = comparison ? comparisonRanges(Object.fromEntries(ASR_MODES.map(mode => [mode, comparison.results[mode].chains.length])) as Record<AsrMode, number>) : []
+  const comparisonRankCount = Math.max(1, ...columnRanges.map(range => range.end - range.start))
+  // {câu đã gửi: bản dịch backend đã trộn vào} của lượt tìm gần nhất — hiện
+  // dưới đúng ô đó để người dùng biết SigLIP đang thấy gì.
+  const [translations, setTranslations] = useState<Record<string, string>>({})
+  const [noteOpen, setNoteOpen] = useState(false)
+  const [note, setNote] = useState('')
+  const noteSave = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (!noteOpen) return
+    const pull = () => {
+      if (document.activeElement?.id !== 'team-note') api.note().then((d) => setNote(d.text)).catch(() => {})
+    }
+    pull()
+    const t = window.setInterval(pull, 2000)
+    return () => window.clearInterval(t)
+  }, [noteOpen])
+  const [autoTranslate, setAutoTranslate] = useState(() => {
+    try {
+      return localStorage.getItem('autoTranslate') !== '0'
+    } catch {
+      return true
+    }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem('autoTranslate', autoTranslate ? '1' : '0')
+    } catch {
+      /* private mode: chỉ mất phần nhớ lựa chọn */
+    }
+  }, [autoTranslate])
   // 1 giai đoạn: nhóm các chain 1-frame theo video, mỗi video một dòng cuộn
   // ngang. >=2 giai đoạn: ma trận, hàng = giai đoạn, cột = một chuỗi ứng viên
   // của video đó.
   const [groupByVideo, setGroupByVideo] = useState(false)
+  // Bước 1 của xoá-giỏ-cả-team: true = đang chờ bấm lần 2 để xác nhận.
+  const [confirmClearTeam, setConfirmClearTeam] = useState(false)
   // "Gom theo video" đổi hẳn cách bày kết quả (lưới ô vuông <-> các dòng cuộn
   // ngang) nên chiều cao trang đổi theo. Giữ nguyên chỗ đang xem.
   useKeepScroll([groupByVideo])
   // Giai đoạn đang sửa tay khi ShotViewer đang mở: 'chain' sửa một mắt xích
   // trong bản xem trước (chưa vào giỏ), 'basket-stage' sửa trực tiếp giai đoạn
-  // đã có trong giỏ (đáp án cuối cùng).
+  // đã có trong giỏ của `owner` (có thể là đồng đội, không chỉ chính mình).
   const [editing, setEditing] = useState<
-    { kind: 'chain'; chain: number; stage: number } | { kind: 'basket-stage'; stage: number } | null
+    | { kind: 'chain'; chain: number; stage: number }
+    | { kind: 'basket-stage'; owner: string; chainIdx: number; stage: number }
+    | null
   >(null)
   const [total, setTotal] = useState(0)
-  // Chỉ số chuỗi đang nộp thẳng lên DRES, null = không nộp gì.
-  const [chainSubmitting, setChainSubmitting] = useState<number | null>(null)
+  // "Load 100 more" (2026-09-15) — chỉ để DUYỆT tìm ảnh đúng khi nó rớt ngoài
+  // top 100, không liên quan điểm số (điểm chỉ tính R@1..R@100, xem
+  // backend `MAX_ANSWERS`). Backend đã xếp hạng sẵn tới `top_k`, xin thêm
+  // không tốn thêm tính toán — chỉ trả nhiều hơn (`MAX_ANSWERS_BROWSE`).
+  const [resultLimit, setResultLimit] = useState(100)
+  // Submission identity follows the payload, independent of result requests/ranks.
+  const pendingSubmissions = useRef(new PendingSubmissions())
+  const [chainSubmitting, setChainSubmitting] = useState<Set<string>>(new Set())
+  const submissionKey = (chain: Chain) => JSON.stringify([basketKey, trakeMaxSlots, chain.video_id, chain.frames.map(f => f.frame_idx)])
 
   // Ô đang thu giọng nói (chỉ MỘT ô tại một thời điểm trên cả trang — một micro
   // vật lý), instance đang chạy, và chữ đã có trong ô TRƯỚC khi bấm micro.
@@ -1417,7 +1710,7 @@ export default function App() {
   // Frame đang phóng to ngay tại lưới kết quả (không mở trang soi). `stage` là
   // chỉ số dòng/giai đoạn nó thuộc về — Task 5 dùng để biết lấy ASR filter của
   // đúng dòng nào cho việc tô đậm trong ZoomView.
-  const [zoomed, setZoomed] = useState<{ frame: FrameRef; stage: number } | null>(null)
+  const [zoomed, setZoomed] = useState<{ frame: FrameRef; stage: number; chain: number } | null>(null)
   // Vị trí cuộn của danh sách kết quả trước khi mở trang soi. Trang soi thay
   // HẲN nội dung trang (không phải overlay) nên danh sách bị unmount và trình
   // duyệt đưa scroll về 0; không tự nhớ thì thoát ra là mất chỗ đang xem.
@@ -1428,15 +1721,26 @@ export default function App() {
   // popover (2026-08-21, theo yêu cầu người dùng "dồn hết vào team-strip cho
   // mọi người dễ giao tiếp") nên state riêng theo dõi CHỈ đáp án của mình là
   // dư thừa.
-  const [basketOpen, setBasketOpen] = useState(false)
   // Frame đang phóng to TỪ TRONG team-strip (🔍) — state riêng chứ không dùng
   // chung `zoomed` của lưới kết quả: team-strip nổi trên MỌI màn (kể cả trang
   // soi frame), mà `zoomed` chỉ được render ở nhánh danh sách kết quả.
   const [basketZoom, setBasketZoom] = useState<BasketCandidate | null>(null)
   // Giỏ của TẤT CẢ KNOWN_USERS — dùng chung cho team picks (global shared state).
   // Mọi người đều thấy giống nhau và đều có thể thao tác (xóa, submit).
+  // Trần số giai đoạn TRAKE — đọc từ .env TRAKE_SLOTS, KHÔNG cho chỉnh tay ở
+  // UI nữa (2026-09-15, theo yêu cầu người dùng "bỏ cái nút chọn mấy cái nữa
+  // mà chuyển qua trake mặc định là 7"): team-strip chỉ hiện đúng số giai
+  // đoạn đã điền/đang mở (`item.frame_ids.length`, xem `teamPicks` và nút +
+  // `revealTrakeStage`), số này chỉ là TRẦN để biết khi nào ẩn nút +.
+  const [trakeMaxSlots, setTrakeMaxSlots] = useState(7)
+  useEffect(() => {
+    api
+      .config()
+      .then((d) => setTrakeMaxSlots(d.trake_slots))
+      .catch(() => {})
+  }, [])
   const [allBaskets, setAllBaskets] = useState<
-    Record<string, { task_type: TaskKind; item: BasketItem | null; items: BasketCandidate[] }>
+    Record<string, { task_type: TaskKind; chains: BasketChain[]; items: BasketCandidate[] }>
   >({})
   const [videoIds, setVideoIds] = useState<string[]>([])
   /** Lựa chọn của ô Video: các TẬP trước (gõ "nấu ăn" là ra ngay), rồi tới
@@ -1445,9 +1749,7 @@ export default function App() {
    *  đâu ô chọn đúng tới đó. */
   const videoOptions = useMemo(
     () => [
-      ...VIDEO_SETS.filter((v) =>
-        videoIds.some((id) => v.prefixes.some((p) => id.startsWith(p + '_'))),
-      ).map((v) => v.label),
+      ...VIDEO_SETS.filter((v) => videoIds.some((id) => v.re.test(id))).map((v) => v.label),
       ...videoIds,
     ],
     [videoIds],
@@ -1528,15 +1830,15 @@ export default function App() {
 
   /** video_id -> tên NHỮNG NGƯỜI KHÁC đang có nó trong giỏ — dùng để
    *  đánh dấu "trùng đồng đội" trên card kết quả. Không tính chính mình.
-   *  Chỉ标记 khi item có frame thật (frame_ids != all None) hoặc có items (kis/qa). */
+   *  TRAKE: quét MỌI chuỗi trong `chains` (2026-09-15, không chỉ 1 chuỗi
+   *  duy nhất nữa) — chỉ tính chuỗi có frame thật (frame_ids != all None). */
   const teamTaken = useMemo(() => {
     const m: Record<string, string[]> = {}
     for (const [u, d] of Object.entries(allBaskets)) {
       if (u === user) continue
       const vids = new Set<string>()
-      if (d.item) {
-        const hasFrame = d.item.frame_ids.some((f) => f != null)
-        if (hasFrame) vids.add(d.item.video_id)
+      for (const c of d.chains) {
+        if (c.frame_ids.some((f) => f != null)) vids.add(c.video_id)
       }
       d.items.forEach((c) => vids.add(c.video_id))
       for (const v of vids) (m[v] ??= []).push(u)
@@ -1551,8 +1853,9 @@ export default function App() {
     for (const [u, d] of Object.entries(allBaskets)) {
       if (u === user) continue
       const keys = new Set<string>()
-      const item = d.item
-      if (item) item.frame_ids.forEach((fi) => fi != null && keys.add(`${item.video_id}#${fi}`))
+      for (const c of d.chains) {
+        c.frame_ids.forEach((fi) => fi != null && keys.add(`${c.video_id}#${fi}`))
+      }
       d.items.forEach((c) => keys.add(`${c.video_id}#${c.frame_idx}`))
       for (const k of keys) (m[k] ??= []).push(u)
     }
@@ -1574,16 +1877,28 @@ export default function App() {
    *  khi chọn lại đúng frame đã biết sai) lẫn team-strip (đã nộp, kết quả
    *  ra sao). */
   const verdictOf = (video_id: string, frame_idx: number) => verdicts.get(frameKey({ video_id, frame_idx }))
-
+  const chainVerdict = (stages: (FrameRef | null)[]) => {
+    const vs = stages.map((f) => (f ? verdictOf(f.video_id, f.frame_idx) : undefined))
+    const v = vs[0]
+    return v && vs.every((x) => x?.verdict === v.verdict) ? v : undefined
+  }
   /** Dải "Team picks" — global shared state: mọi người thấy giống nhau, ai
    *  cũng có thể thao tác (xóa, nộp). Đọc từ allBaskets (tất cả users), là
    *  nơi DUY NHẤT nộp DRES từ 2026-08-21 (thay hẳn giỏ hàng popover cũ).
    *
    *  KIS/Q&A: mỗi ứng viên là một card rời (`kisQa`), y hệt trước đây.
-   *  TRAKE: các giai đoạn của CÙNG một user gộp thành MỘT khối
-   *  (`trakeGroups`) — cần gộp mới có chỗ đặt nút "Nộp cả chuỗi", và giữ
-   *  nguyên `null` cho giai đoạn chưa chọn (không lọc bỏ như trước) để còn
-   *  hiện được ô trống "chưa chọn", giống panel giỏ cũ. */
+   *  TRAKE (2026-09-15, đảo "giỏ chỉ giữ 1 chuỗi"): mỗi CHUỖI trong
+   *  `chains` là một khối riêng (`trakeGroups`) — một user có thể có NHIỀU
+   *  khối cạnh nhau (`chainIdx` phân biệt), để giữ song song vài chuỗi đang
+   *  nghi ngờ và so sánh trước khi nộp. Giữ nguyên `null` cho giai đoạn
+   *  chưa chọn (không lọc bỏ) để còn hiện được ô trống "chưa chọn".
+   *
+   *  `entries` (2026-09-15, theo yêu cầu người dùng "muốn nó hiện theo thời
+   *  gian", đảo lại 2026-09-16 vì "nộp mới nhất phải xuất hiện đầu") — TRỘN
+   *  cả kisQa lẫn trakeGroups thành MỘT danh sách, sắp theo `added_at` GIẢM
+   *  DẦN (mới nhất trước) thay vì theo thứ tự `KNOWN_USERS`. Thiếu
+   *  `added_at` (dữ liệu từ trước tính năng này) coi như 0 — xếp xuống cuối,
+   *  hợp lý vì chúng chắc chắn có TRƯỚC mọi pick mới. */
   type Dup = 'frame' | 'video' | null
   const teamPicks = useMemo(() => {
     const toFrame = (video_id: string, frame_idx: number): FrameRef => ({
@@ -1593,29 +1908,44 @@ export default function App() {
       shot_id: '',
       timestamp_ms: 0,
     })
-    const kisQaRaw: { frame: FrameRef; user: string; submitted: boolean }[] = []
+    const kisQaRaw: { frame: FrameRef; user: string; submitted: boolean; addedAt: number }[] = []
     const trakeRaw: {
       user: string
+      chainIdx: number
       video_id: string
       stages: (FrameRef | null)[]
       submitted: boolean
+      addedAt: number
     }[] = []
-    for (const [u, d] of Object.entries(allBaskets)) {
-      if (d.item && d.item.frame_ids.some((fi) => fi != null)) {
+    for (const u of KNOWN_USERS) {
+      const d = allBaskets[u]
+      // Chưa chọn frame nào thì KHÔNG hiện gì cho chuỗi đó — card rỗng
+      // "select a result" đã thử rồi bỏ (2026-09-15, theo yêu cầu người dùng
+      // "nếu k chọn thì k hiện gì sẽ tốt hơn"): chọn frame đầu tiên vẫn đi qua
+      // kết quả tìm kiếm (⚡ GĐ 1), không cần placeholder ở team-strip.
+      ;(d?.chains ?? []).forEach((chain, chainIdx) => {
+        if (!chain.frame_ids.some((fi) => fi != null)) return
         trakeRaw.push({
           user: u,
-          video_id: d.item.video_id,
-          stages: d.item.frame_ids.map((fi) => (fi != null ? toFrame(d.item!.video_id, fi) : null)),
-          submitted: Boolean(d.item.submitted),
+          chainIdx,
+          video_id: chain.video_id,
+          // Không tự thêm slot trống nào ngoài những gì Mongo đã lưu — đuôi
+          // NULL chỉ xuất hiện khi chính người dùng bấm nút + (`revealChainStage`,
+          // xem AGENTS.md §3.5/§5), lưu lại ở backend nên mọi người đều thấy
+          // giống nhau, không phải hiện đủ một trần cố định như trước.
+          stages: chain.frame_ids.map((fi) => (fi != null ? toFrame(chain.video_id, fi) : null)),
+          submitted: Boolean(chain.submitted),
+          addedAt: chain.added_at ?? 0,
         })
-      }
-      d.items.forEach((c) =>
+      })
+      for (const c of d?.items ?? []) {
         kisQaRaw.push({
           frame: toFrame(c.video_id, c.frame_idx),
           user: u,
           submitted: Boolean(c.submitted),
-        }),
-      )
+          addedAt: c.added_at ?? 0,
+        })
+      }
     }
     // Đếm trùng frame/video trên TOÀN BỘ pick đã chọn — cả kisQa lẫn mọi
     // giai đoạn TRAKE không-null — để tô đúng viền cam/đỏ dù pick nằm ở đâu.
@@ -1629,13 +1959,16 @@ export default function App() {
     trakeRaw.forEach((g) => g.stages.forEach((f) => f && bump(f.video_id, f.frame_idx)))
     const dupOf = (video_id: string, frame_idx: number): Dup =>
       frameCount[`${video_id}#${frame_idx}`] > 1 ? 'frame' : videoCount[video_id] > 1 ? 'video' : null
-    return {
-      kisQa: kisQaRaw.map((p) => ({ ...p, dup: dupOf(p.frame.video_id, p.frame.frame_idx) })),
-      trakeGroups: trakeRaw.map((g) => ({
-        ...g,
-        dup: g.stages.map((f): Dup => (f ? dupOf(f.video_id, f.frame_idx) : null)),
-      })),
-    }
+    const kisQa = kisQaRaw.map((p) => ({ ...p, dup: dupOf(p.frame.video_id, p.frame.frame_idx) }))
+    const trakeGroups = trakeRaw.map((g) => ({
+      ...g,
+      dup: g.stages.map((f): Dup => (f ? dupOf(f.video_id, f.frame_idx) : null)),
+    }))
+    const entries = [
+      ...kisQa.map((p) => ({ kind: 'kisqa' as const, addedAt: p.addedAt, p })),
+      ...trakeGroups.map((g) => ({ kind: 'trake' as const, addedAt: g.addedAt, g })),
+    ].sort((a, b) => b.addedAt - a.addedAt)
+    return { kisQa, trakeGroups, entries }
   }, [allBaskets])
 
   // ĐỌC task_type từ server, không ghi đè nó lúc mount.
@@ -1659,35 +1992,11 @@ export default function App() {
     }
   }, [basketKey])
 
-  /** Đổi định dạng nộp — lời ghi task_type DUY NHẤT, cho CẢ giỏ DRES lẫn danh
-   *  sách Sơ tuyển (2026-08-20: panel Sơ tuyển bỏ ô chọn task riêng, gộp về
-   *  đây — hai chỗ chọn task cho cùng một thứ chỉ tạo cơ hội lệch nhau).
-   *
-   *  Cả hai backend đều XOÁ dữ liệu cũ khi task đổi (hình dạng dòng kis/qa vs
-   *  trake khác nhau), nên hỏi trước khi mất danh sách sơ tuyển đã dựng tay —
-   *  giỏ DRES thì tối đa vài dòng, còn danh sách kia có thể là 100 dòng đã xếp
-   *  thứ hạng. */
-  const changeTask = async (t: TaskKind) => {
+  /** Đổi định dạng nộp — lời ghi task_type DUY NHẤT. */
+  const changeTask = (t: TaskKind) => {
     if (t === task) return
-    const prev = task
-    setTask(t) // đổi tab ngay, không đợi round1.get() — round1 chỉ quyết định có cần hỏi/revert hay không
-    const r1 = await api.round1.get(user).catch(() => null)
-    if (
-      r1 &&
-      r1.task !== t &&
-      r1.rows.length &&
-      !confirm(
-        `Switching to ${t.toUpperCase()} will delete ${r1.rows.length} rows from the Prelim list. Continue?`,
-      )
-    ) {
-      setTask(prev)
-      return
-    }
+    setTask(t)
     api.basket.setType(basketKey, t).then(reloadAllBaskets).catch(() => {})
-    api.round1
-      .setMeta(user, withTaskSuffix(r1?.name || '', t), t)
-      .then(() => setRound1Token((x) => x + 1))
-      .catch(() => {})
   }
 
   useEffect(() => {
@@ -1835,15 +2144,20 @@ export default function App() {
     }
   }
 
-  /** Nhãn ngắn cho dải trạng thái mic — "đang thu vào đâu". */
-  const voiceTargetLabel = (t: VoiceTarget): string => {
-    // `kind` của nhánh ocr/asr là một UNION hai literal ('ocr'|'asr'), nên so
-    // sánh trực tiếp t.kind === 'ocr' không đủ để TS loại trừ nhánh đó khỏi
-    // union — dùng `'line' in t` (kiểm tra thuộc tính) để narrow đúng.
-    if (!('line' in t)) return t.kind.toUpperCase()
-    if (t.line > 0) return `Hint ${t.line}`
-    return rows.length > 1 ? `Stage ${t.row + 1}` : 'Query'
-  }
+  // ←/→ trong kính lúp: đi hết các frame của một chuỗi (temporal) rồi sang
+  // chuỗi kế; chuỗi 1 giai đoạn thì mỗi chuỗi chỉ có 1 frame nên là candidate kế.
+  useEffect(() => {
+    if (!zoomed) return
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      const range = columnForIndex(columnRanges, zoomed.chain) ?? { start: 0, end: chains.length }
+      const next = neighboringFrame(chains, zoomed, e.key === 'ArrowLeft' ? -1 : 1, range)
+      if (next) setZoomed({ ...next, frame: chains[next.chain].frames[next.stage] })
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [zoomed, chains, comparison])
 
   // Phím tắt Alt+1/2/3/M — KHÔNG dùng Ctrl+1/2/3: đó là phím chuyển tab có sẵn
   // của Chrome/Edge/Firefox, trang không chặn lại được (OS/browser nuốt trước
@@ -1898,12 +2212,19 @@ export default function App() {
    *  của nó (xem core/retrieval.py::search). */
   const usedRows = () => rows.filter(rowHasContent)
 
-  const search = async () => {
+  /** `limit` mặc định KHÔNG gửi (bỏ trống = 100, trần điểm số của đề — xem
+   *  backend `MAX_ANSWERS`). Chỉ "Load 100 more" (`loadMore`) mới tự nâng nó
+   *  lên, cho mục đích DUYỆT tìm ảnh đúng khi nó rớt ngoài top 100 — hạng đó
+   *  không bao giờ tính điểm, nhưng vẫn hữu ích để biết ảnh đúng nằm đâu mà
+   *  sửa lại câu query. */
+  const runSearch = async (limit?: number, mode: AsrMode | 'all' = asrSelection) => {
+    const generation = ++requestGeneration.current
+    pendingMode.current = mode
     setLoading(true)
     setError('')
     try {
       const used = usedRows()
-      if (!used.length) throw new Error('Enter a description or pick at least one filter (OCR/ASR/Object/Video)')
+      if (!used.length) throw new Error('Enter a description or pick at least one filter (OCR/ASR/Video/Image)')
 
       // MỘT request mang cả danh sách giai đoạn, mỗi giai đoạn mang các câu tả
       // cùng cảnh + filter của nó — backend giao mềm trong từng giai đoạn rồi
@@ -1913,22 +2234,60 @@ export default function App() {
       //
       // KHÔNG gửi `min_match`: mặc định ceil(M/2) của backend là nguồn sự thật.
       //
-      // KHÔNG gửi `top_k` (độ sâu retrieval) lẫn `limit` (số kết quả trả về):
-      // cả hai là tham số hệ thống, nguồn sự thật DUY NHẤT là
-      // `backend/config/settings.py` (`TOP_K` / `MAX_ANSWERS`).
-      const d = await api.search({
-        stages: used.map((r) => ({ queries: rowQueries(r), filters: toFilters(r, videoIds) })),
-      })
-
-      setChains(d.chains)
+      // KHÔNG gửi `top_k` (độ sâu retrieval): tham số hệ thống, nguồn sự thật
+      // DUY NHẤT là `backend/config/settings.py::TOP_K`.
+      if (mode === 'all' && !used.some(r => r.asr.trim())) throw new Error('Enter an ASR filter to compare rankings')
+      const body = {
+        stages: used.map((r) => ({
+          queries: rowQueries(r),
+          filters: toFilters(r, videoIds),
+          image_refs: r.imageRefs,
+        })),
+        ...(limit ? { limit } : {}),
+        auto_translate: autoTranslate,
+        exclude_refs: excludeRefs,
+        asr_mode: mode === 'all' ? 'current' as const : mode,
+      }
+      const d = mode === 'all' ? await api.compareSearch(body) : await api.search(body)
+      if (generation !== requestGeneration.current) return
+      if ('results' in d) {
+        setComparison(d)
+        setChains(ASR_MODES.flatMap(m => d.results[m].chains))
+        setTotal(ASR_MODES.reduce((n, m) => n + d.results[m].total, 0))
+      } else {
+        setComparison(null)
+        setChains(d.chains)
+        setTotal(d.total)
+      }
+      setResponseMode(mode)
+      setZoomed(null)
+      setExclusions(Object.fromEntries(d.exclusions.map((x) => [frameKey(x.ref), x])))
+      setTranslations(d.translations)
       setEditing(null)
-      setTotal(d.total)
+      setResultLimit(limit ?? 100)
     } catch (e) {
-      setError(String(e instanceof Error ? e.message : e))
+      if (generation === requestGeneration.current) setError(String(e instanceof Error ? e.message : e))
     } finally {
-      setLoading(false)
+      if (generation === requestGeneration.current) setLoading(false)
     }
   }
+
+  const search = () => runSearch()
+
+  // Thêm/bỏ một frame loại trừ thì kết quả đang hiện đã sai ngay — tìm lại luôn.
+  useEffect(() => {
+    try {
+      localStorage.setItem('excludeRefs', JSON.stringify(excludeRefs))
+    } catch {}
+    if (loading || chains.length || comparison) runSearch(resultLimit, loading ? pendingMode.current : responseMode)
+  }, [excludeRefs])
+
+  /** Chạy lại ĐÚNG truy vấn hiện tại với `limit` cao hơn 100 — backend đã
+   *  xếp hạng sẵn tới `top_k` (5000) nên đây không phải tìm lại từ đầu, chỉ
+   *  trả về nhiều hơn trong những gì đã có. Thay hẳn `chains` (không phải
+   *  ghép nối): thứ tự xếp hạng ổn định nên 100 đầu vẫn y hệt, chỉ thêm phần
+   *  đuôi. */
+  const loadMore = () => runSearch(resultLimit + 100, responseMode)
 
   /** Xoá SẠCH mọi điều kiện tìm kiếm, đưa giao diện về như chưa nhập gì.
    *
@@ -1939,15 +2298,42 @@ export default function App() {
    *  điều kiện tìm kiếm.
    */
   const clearAll = () => {
+    ++requestGeneration.current
+    setLoading(false)
+    setComparison(null)
+    setComparisonTranscripts({})
+    setZoomed(null)
     // Micro đang thu mà xoá sạch thì chữ tiếp theo rơi vào một dòng vừa bị dựng lại.
     stopVoiceIfRecording(() => true)
     setRows([emptyRow()])
     setChains([])
+    setTranslations({})
     setTotal(0)
+    setResultLimit(100)
     setEditing(null)
     setError('')
     setGroupByVideo(false)
     flash('Cleared all search conditions')
+  }
+
+  /** Xoá SẠCH giỏ của CẢ 5 người (không phải chỉ user hiện tại) — nút khẩn
+   *  cấp đặt cạnh khung KIS/Q&A/TRAKE, theo yêu cầu người dùng (2026-09-15).
+   *  Xác nhận 2 bước bằng state `confirmClearTeam` thay vì `window.confirm()`:
+   *  hành động không thể hoàn tác và ảnh hưởng dữ liệu thật của 4 người khác,
+   *  nên cần một cú bấm rõ ràng ngay trên UI (không phải hộp thoại trình
+   *  duyệt dễ bấm nhầm Enter) trước khi xoá thật. */
+  const clearAllTeamBaskets = async () => {
+    if (!confirmClearTeam) {
+      setConfirmClearTeam(true)
+      // Tự huỷ xác nhận sau 4s — tránh bấm lại lần 2 "hụt" lâu sau đó, khi
+      // người dùng đã quên là mình vừa bấm lần 1.
+      setTimeout(() => setConfirmClearTeam(false), 4000)
+      return
+    }
+    setConfirmClearTeam(false)
+    await Promise.all(KNOWN_USERS.map((u) => api.basket.clear(u)))
+    reloadAllBaskets()
+    flash('Cleared basket for all users')
   }
 
   /** Các frame đang trong đáp án/giỏ của qid này — để tô trạng thái "đang
@@ -1956,22 +2342,18 @@ export default function App() {
   const selectedKeys = useMemo(() => {
     const own = allBaskets[user]
     if (task === 'trake') {
-      if (!own?.item) return new Set<string>()
-      return new Set(
-        (own.item.frame_ids || [])
-          .filter((f): f is number => f != null)
-          .map((f) => `${own.item!.video_id}:${f}`),
-      )
+      const keys = new Set<string>()
+      for (const c of own?.chains ?? []) {
+        for (const f of c.frame_ids) if (f != null) keys.add(`${c.video_id}:${f}`)
+      }
+      return keys
     }
     return new Set((own?.items || []).map((c) => candidateKey(c.video_id, c.frame_idx)))
   }, [allBaskets, user, task])
 
-  /** Chuỗi hợp lệ: cùng MỘT video và frame_idx tăng dần. validate.py chặn cả hai,
-   *  nên chặn luôn ở đây cho biết sớm — DP đã bảo đảm, nhưng sửa tay thì không. */
-  const chainValid = (c: Chain) =>
-    c.frames.every(
-      (f, i) => f.video_id === c.video_id && (i === 0 || f.frame_idx > c.frames[i - 1].frame_idx),
-    )
+  /** Chuỗi hợp lệ: cùng MỘT video — DP đã bảo đảm, nhưng sửa tay thì không.
+   *  Không bắt frame_idx tăng dần (bỏ 2026-09-15, validate.py cũng đã bỏ). */
+  const chainValid = (c: Chain) => c.frames.every((f) => f.video_id === c.video_id)
 
   /** Thay đúng một mắt xích, giữ nguyên phần còn lại của chuỗi. */
   const replaceStage = (ci: number, si: number, f: FrameRef) =>
@@ -2016,49 +2398,33 @@ export default function App() {
     const v = verdictOf(f.video_id, f.frame_idx)
     return (
       <article
-        id={`result-${frameKey(f)}`}
+        id={`result-${columnForIndex(columnRanges, ci)?.mode ?? responseMode}-${ci}-${frameKey(f)}`}
         key={frameKey(f)}
         className={`result-card ${selectedKeys.has(frameKey(f)) ? 'selected' : ''} ${dup.cls} ${v ? VERDICT_BADGE[v.verdict].cls : ''}`}
         onClick={() => openInspect(f)}
         onMouseEnter={() => handleMouseEnter(f)}
         onMouseLeave={handleMouseLeave}
         tabIndex={0}
-        title={dup.title ?? (v ? `${VERDICT_BADGE[v.verdict].label} — nộp bởi ${v.user}` : 'Click to browse source frames around here')}
+        title={dup.title ?? (v ? `${VERDICT_BADGE[v.verdict].label} — by ${v.user}` : 'Click to browse source frames — drag to search by image')}
+        {...frameDragProps(f)}
       >
-        <ZoomButton onZoom={() => setZoomed({ frame: f, stage: 0 })} />
+        <ZoomButton onZoom={() => setZoomed({ frame: f, stage: 0, chain: ci })} />
         <FrameImage frame={f} alt={`${f.video_id} ${f.frame_idx}`} priority={ci < 12} />
-        {v && <VerdictTag v={v} />}
         <div className="card-meta">
           {showVideoId && <b>{f.video_id}</b>}
           <span>
             {f.frame_idx} · {chain.score.toFixed(3)}
           </span>
         </div>
-        {/* TRAKE không có hai nút này: một frame lẻ không nói được nó thuộc
-            giai đoạn nào — chọn theo chuỗi nhiều giai đoạn ở bên dưới. Cùng
-            một hàng góc trên-phải (card-actions), không phải hai góc riêng. */}
-        {task !== 'trake' && (
-          <div className="card-actions">
-            <SelectButton
-              onSelect={() =>
-                round1Mode
-                  ? round1Add({ video_id: f.video_id, frame_idx: f.frame_idx })
-                  : setKisQaItem(f)
-              }
-              title={
-                round1Mode
-                  ? 'Append to the end of the Prelim submission list'
-                  : 'Select this frame as the answer'
-              }
-            />
-            {!round1Mode && (
-              <QuickSubmitButton
-                task={task}
-                onSubmit={(answer) => directSubmit(f.video_id, f.frame_idx, answer)}
-              />
-            )}
-          </div>
-        )}
+        {/* TRAKE không có ⚡ (frame lẻ không nói được thuộc giai đoạn nào), còn
+            🚀 thì nộp thẳng `TR-<video>-<frame>`. Cùng một hàng góc trên-phải. */}
+        <div className="card-actions">
+          <SelectButton
+            onSelect={() => (task === 'trake' ? addTrakeFrame(f) : setKisQaItem(f))}
+            title={task === 'trake' ? 'Put into the first empty TRAKE stage in your basket' : 'Select this frame as the answer'}
+          />
+          <QuickSubmitButton task={task} onSubmit={(answer) => directSubmit(f.video_id, f.frame_idx, answer)} />
+        </div>
       </article>
     )
   }
@@ -2070,7 +2436,7 @@ export default function App() {
     if (chain.frames.length === 1) return frameCard(chain, ci)
 
     const ok = chainValid(chain)
-    const invalidHint = 'Chain must share one video with frame_idx increasing'
+    const invalidHint = 'Chain must share one video'
     return (
       <article
         className={`chain-row ${teamTaken[chain.video_id] ? 'team-dup-video' : ''}`}
@@ -2080,47 +2446,28 @@ export default function App() {
         <header>
           <b>{chain.video_id}</b>
           <div className="chain-row-actions">
-            {/* Chế độ sơ tuyển: cả chuỗi thành MỘT dòng TRAKE trong file CSV
-                (nút y hệt, chỉ khác đích ghi — xem §3.7 AGENTS.md). */}
             <button
               className="select-button"
               disabled={!ok}
-              title={
-                !ok
-                  ? invalidHint
-                  : round1Mode
-                    ? 'Add the whole chain as one row in the Prelim submission list'
-                    : 'Put the whole chain in the basket — replaces the current answer (if any)'
-              }
-              onClick={() =>
-                round1Mode
-                  ? round1Add({
-                      video_id: chain.video_id,
-                      frame_ids: chain.frames.map((f) => f.frame_idx),
-                    })
-                  : commitChain(chain)
-              }
+              title={!ok ? invalidHint : 'Put the whole chain in the basket — replaces the current answer (if any)'}
+              onClick={() => commitChain(chain)}
             >
               <BoltIcon />
             </button>
-            {/* Nộp thẳng cả chuỗi: đặt đủ N giai đoạn rồi gọi luôn /submit-dres.
-                Không phải bỏ từng frame vào giỏ rồi mở giỏ ra bấm nộp. */}
-            {!round1Mode && (
-              <button
-                className="submit-dres-button"
-                disabled={!ok || chainSubmitting === ci || task !== 'trake'}
-                title={
-                  task !== 'trake'
-                    ? 'Switch "Submit as" to TRAKE to submit the whole chain'
-                    : ok
-                      ? 'Put the whole chain in the basket, then submit to DRES directly'
-                      : invalidHint
-                }
-                onClick={() => submitChain(chain, ci)}
-              >
-                <RocketIcon />
-              </button>
-            )}
+            <button
+              className="submit-dres-button"
+              disabled={!ok || chainSubmitting.has(submissionKey(chain)) || task !== 'trake'}
+              title={
+                task !== 'trake'
+                  ? 'Switch "Submit as" to TRAKE to submit the whole chain'
+                  : ok
+                    ? 'Put the whole chain in the basket, then submit to DRES directly'
+                    : invalidHint
+              }
+              onClick={() => submitChain(chain)}
+            >
+              <RocketIcon />
+            </button>
           </div>
         </header>
         <div className="chain-frames">
@@ -2139,11 +2486,11 @@ export default function App() {
               }}
               onMouseEnter={() => handleMouseEnter(f)}
               onMouseLeave={handleMouseLeave}
-              title={dup.title ?? (v ? `${VERDICT_BADGE[v.verdict].label} — nộp bởi ${v.user}` : `Stage ${si + 1} — click to change frame`)}
+              title={dup.title ?? (v ? `${VERDICT_BADGE[v.verdict].label} — by ${v.user}` : `Stage ${si + 1} — click to change frame`)}
+              {...frameDragProps(f)}
             >
-              <ZoomButton onZoom={() => setZoomed({ frame: f, stage: si })} />
+              <ZoomButton onZoom={() => setZoomed({ frame: f, stage: si, chain: ci })} />
               <FrameImage frame={f} alt={`stage ${si + 1}`} />
-              {v && <VerdictTag v={v} />}
               <div className="card-meta">
                 <b>Stage {si + 1}</b>
                 <span>{f.frame_idx}</span>
@@ -2160,22 +2507,9 @@ export default function App() {
                       ? `Set this frame as stage ${si + 1} in the basket`
                       : 'Set this frame as the answer — replaces the current answer (if any)'
                   }
-                  onSelect={() =>
-                    round1Mode
-                      ? round1Add({ video_id: f.video_id, frame_idx: f.frame_idx })
-                      : task === 'trake'
-                        ? setBasketStage(si, f)
-                        : setKisQaItem(f)
-                  }
+                  onSelect={() => (task === 'trake' ? writeOwnStage(si, f) : setKisQaItem(f))}
                 />
-                {/* Chỉ có ý nghĩa cho kis/qa — một giai đoạn TRAKE không tự
-                    nộp thẳng được, phải đủ cả chuỗi (nút 🚀 Nộp chuỗi riêng). */}
-                {!round1Mode && (
-                  <QuickSubmitButton
-                    task={task}
-                    onSubmit={(answer) => directSubmit(f.video_id, f.frame_idx, answer)}
-                  />
-                )}
+                <QuickSubmitButton task={task} onSubmit={(answer) => directSubmit(f.video_id, f.frame_idx, answer)} />
               </div>
             </article>
             )
@@ -2200,28 +2534,86 @@ export default function App() {
    *  `frame_idx` luôn bắt buộc — Q&A nộp answer trơn không kèm frame đã bỏ
    *  (2026-09-03, yêu cầu người dùng "qa bây giờ có nộp frame rồi"). */
   const directSubmit = async (video_id: string, frame_idx: number, answer?: string) => {
-    const r = await api.basket.submitItem(basketKey, { video_id, frame_idx, answer })
-    flash(r.ok ? `Submitted to DRES${r.verdict ? ` — ${r.verdict}` : ''}` : `DRES submit failed: ${r.errors.join('; ')}`)
+    const r =
+      task === 'trake'
+        ? await api.basket.submitTrake(basketKey, { video_id, frame_ids: [frame_idx] }, trakeMaxSlots)
+        : await api.basket.submitItem(basketKey, { video_id, frame_idx, answer })
+    flashDres(r, 'Submitted')
     reloadAllBaskets()
     reloadVerdicts()
     return r
   }
 
-  /** TRAKE: gán frame cho đúng một giai đoạn trong giỏ, không đụng giai đoạn khác. */
-  const setBasketStage = async (stage: number, f: FrameRef) => {
-    await api.basket.setStage(basketKey, stage, { video_id: f.video_id, frame_idx: f.frame_idx })
+  /** `description` = lời giải thích của DRES (nếu có) — với TRAKE đây là nơi
+   *  duy nhất có thể nói giai đoạn nào sai, vì phán quyết chỉ có một cho cả chuỗi. */
+  const flashDres = (r: DresSubmitReport, what: string) =>
+    flash(
+      r.ok
+        ? `${what} to DRES${r.verdict ? ` — ${r.verdict}` : ''}${r.description ? ` · ${r.description}` : ''}`
+        : `DRES submit failed: ${r.errors.join('; ')}`,
+    )
+
+  /** TRAKE: gán frame cho đúng một giai đoạn của chuỗi `chainIdx` trong giỏ
+   *  của `owner`, không đụng giai đoạn khác lẫn các chuỗi khác. */
+  const setBasketStage = async (owner: string, chainIdx: number, stage: number, f: FrameRef) => {
+    await api.basket.setChainStage(owner, chainIdx, stage, { video_id: f.video_id, frame_idx: f.frame_idx })
     reloadAllBaskets()
-    flash(`Set frame for stage ${stage + 1}`)
+    flash(`Set frame for ${owner === user ? '' : `${owner}'s `}stage ${stage + 1}`)
   }
 
-  /** Đặt cả chuỗi đã xem trước vào giỏ trong MỘT request, thay hẳn đáp án TRAKE
-   *  hiện tại (kể cả khi nó nhiều/ít giai đoạn hơn chuỗi mới).
-   *
-   *  `setStages` thay hẳn item nên không cần xoá trước; trước đây là
-   *  `removeItem` + N lần `setStage` nối tiếp, tức N+1 vòng đi-về cho một thao
-   *  tác vốn nguyên khối. */
+  /** TRAKE: mở thêm MỘT ô trống ở cuối chuỗi `chainIdx` của `owner` (nút +
+   *  trên team-strip) — ai cũng bấm được, nhất quán với nộp/xoá chuỗi của bất
+   *  kỳ ai. Ô mở ra lưu ở backend (`revealChainStage`) nên mọi người thấy
+   *  giống nhau, không phải trạng thái riêng của người bấm. */
+  const revealTrakeStage = async (owner: string, chainIdx: number) => {
+    await api.basket.revealChainStage(owner, chainIdx)
+    reloadAllBaskets()
+  }
+
+  /** TRAKE: ghi frame vào đúng `stage` của CHUỖI ĐANG HOẠT ĐỘNG của mình —
+   *  chuỗi CUỐI CÙNG trong danh sách nếu cùng video, ngược lại bắt đầu một
+   *  chuỗi MỚI (2026-09-15, đảo "giỏ chỉ giữ 1 chuỗi"). KHÔNG xoá các chuỗi
+   *  khác đang có, khác hẳn hành vi cũ (đổi video từng xoá sạch chuỗi duy
+   *  nhất). Dùng cho ⚡ GĐ i tường minh trên bản xem trước MỘT chuỗi cụ thể —
+   *  gộp theo video ở đây là CHỦ Ý (nhiều lần bấm GĐ 1/GĐ 2/... phải ghép
+   *  thành đúng 1 chuỗi đang xây dần, không phải nhiều chuỗi rời). ⚡ Chọn
+   *  (frame lẻ, `addTrakeFrame`) KHÔNG dùng hàm này nữa (đảo 2026-09-15) —
+   *  luôn tạo chuỗi mới độc lập, không gộp. */
+  const writeOwnStage = async (stage: number, f: FrameRef) => {
+    const chains = allBaskets[user]?.chains ?? []
+    const lastIdx = chains.length - 1
+    if (lastIdx >= 0 && chains[lastIdx].video_id === f.video_id) {
+      await setBasketStage(user, lastIdx, stage, f)
+      return
+    }
+    const frame_ids: (number | null)[] = new Array(stage + 1).fill(null)
+    frame_ids[stage] = f.frame_idx
+    await api.basket.addChain(basketKey, { video_id: f.video_id, frame_ids })
+    reloadAllBaskets()
+    flash(`Started a new chain — stage ${stage + 1}`)
+  }
+
+  /** TRAKE ⚡ trên frame lẻ (kết quả 1 giai đoạn, không phải bản xem trước
+   *  chuỗi nhiều giai đoạn): LUÔN tạo một chuỗi MỚI độc lập, 1 frame —
+   *  KHÔNG gộp vào chuỗi cuối cùng dù trùng video (đảo 2026-09-15, theo yêu
+   *  cầu người dùng: "đa người giữ nhiều trake khác video được thì 1 người
+   *  cũng vậy" — gộp theo video từng khiến bấm ⚡ hai lần liên tiếp tưởng ra
+   *  2 chuỗi rời lại lặng lẽ dồn vào 1 chuỗi 2 giai đoạn). Khác `writeOwnStage`
+   *  (vẫn gộp theo video) — hàm đó phục vụ ⚡ GĐ i trên bản xem trước MỘT
+   *  chuỗi cụ thể, nơi việc gộp là chủ ý (ghép nhiều lần bấm thành đúng 1
+   *  chuỗi đang xây dựng dần). */
+  const addTrakeFrame = async (f: FrameRef) => {
+    await api.basket.addChain(basketKey, { video_id: f.video_id, frame_ids: [f.frame_idx] })
+    reloadAllBaskets()
+    flash('Added a new chain')
+  }
+
+  /** Thêm cả chuỗi đã xem trước vào giỏ như MỘT chuỗi MỚI trong danh sách
+   *  (2026-09-15, đảo "thay hẳn đáp án" — giữ được nhiều chuỗi song song để
+   *  so sánh trước khi nộp, xem `Basket.add_chain`). Một request duy nhất
+   *  thay vì N lần `set_chain_stage` nối tiếp cho một chuỗi nguyên khối. */
   const commitChain = async (chain: Chain) => {
-    await api.basket.setStages(basketKey, {
+    await api.basket.addChain(basketKey, {
       video_id: chain.video_id,
       frame_ids: chain.frames.map((f) => f.frame_idx),
     })
@@ -2229,34 +2621,41 @@ export default function App() {
     flash('Chain added to basket')
   }
 
-  /** Nộp thẳng cả chuỗi: đặt đủ N giai đoạn rồi gọi luôn submit-dres.
-   *
-   *  Dùng chung đúng một đường nộp với KIS/Q&A (giỏ → validate → DRES), không
-   *  có endpoint riêng cho TRAKE — nộp thành công thì backend tự dọn giỏ. */
-  const submitChain = async (chain: Chain, ci: number) => {
-    setChainSubmitting(ci)
+  /** Nộp thẳng cả chuỗi qua `submit-trake` theo N của lần nộp này — KHÔNG ghi
+   *  vào giỏ, chuỗi TRAKE đang ở giỏ giữ nguyên. */
+  const submitChain = async (chain: Chain) => {
+    const key = submissionKey(chain)
+    const token = pendingSubmissions.current.begin(key)
+    if (!token) return
+    setChainSubmitting(pendingSubmissions.current.keys())
     try {
-      await commitChain(chain)
-      const r = await api.basket.submitDres(basketKey, chain.frames.length)
-      flash(r.ok ? `Chain submitted to DRES${r.verdict ? ` — ${r.verdict}` : ''}` : `DRES submit failed: ${r.errors.join('; ')}`)
+      flashDres(
+        await api.basket.submitTrake(
+          basketKey,
+          { video_id: chain.video_id, frame_ids: chain.frames.map((f) => f.frame_idx) },
+          trakeMaxSlots,
+        ),
+        'Chain submitted',
+      )
       reloadAllBaskets()
       reloadVerdicts()
     } catch (e) {
       setError(`Chain submit failed: ${e instanceof Error ? e.message : e}`)
     } finally {
-      setChainSubmitting(null)
+      pendingSubmissions.current.finish(key, token)
+      setChainSubmitting(pendingSubmissions.current.keys())
     }
   }
 
-  /** Nộp cả chuỗi TRAKE của một khối trong team-strip — khác `submitChain` ở
-   *  chỗ chuỗi đã NẰM SẴN trong giỏ của `owner` (không phải bản xem trước ở
-   *  lưới kết quả), nên chỉ cần gọi thẳng submit-dres, không cần commitChain
-   *  trước. `owner` có thể là chính mình hoặc bất kỳ ai trong team — ai cũng
-   *  nộp được chuỗi của bất kỳ ai (nhất quán với nút × xoá đã có sẵn). */
-  const submitTeamChain = async (owner: string, nStages: number) => {
+  /** Nộp MỘT chuỗi TRAKE (`chainIdx`) của một khối trong team-strip — khác
+   *  `submitChain` ở chỗ chuỗi đã NẰM SẴN trong giỏ của `owner` (không phải
+   *  bản xem trước ở lưới kết quả), nên chỉ cần gọi thẳng submit-dres, không
+   *  cần commitChain trước. `owner` có thể là chính mình hoặc bất kỳ ai trong
+   *  team — ai cũng nộp được chuỗi của bất kỳ ai (nhất quán với nút × xoá đã
+   *  có sẵn). Các chuỗi KHÁC của `owner` không bị đụng tới. */
+  const submitTeamChain = async (owner: string, chainIdx: number) => {
     try {
-      const r = await api.basket.submitDres(owner, nStages)
-      flash(r.ok ? `Chain submitted to DRES${r.verdict ? ` — ${r.verdict}` : ''}` : `DRES submit failed: ${r.errors.join('; ')}`)
+      flashDres(await api.basket.submitDres(owner, chainIdx), 'Chain submitted')
       reloadAllBaskets()
       reloadVerdicts()
     } catch (e) {
@@ -2264,61 +2663,18 @@ export default function App() {
     }
   }
 
-  /** Xoá CẢ chuỗi TRAKE của một khối trong team-strip, không chỉ một giai
-   *  đoạn — người dùng có nút × riêng cho từng giai đoạn, nhưng chưa có cách
-   *  bỏ hẳn cả pick cùng lúc. Xoá từng giai đoạn (`removeStage`) thay vì gọi
-   *  `api.basket.clear()`: clear xoá SẠCH giỏ của owner (cả `items` KIS/QA
-   *  nếu owner tình cờ còn giữ), trong khi ở đây chỉ nên xoá đúng phần TRAKE
-   *  đang hiện trong khối này.
-   *
-   *  TUẦN TỰ, không `Promise.all`: `remove_stage` ở backend đọc-sửa-ghi
-   *  không atomic, bắn song song N request cùng sửa một doc thì request ghi
-   *  sau đè mất kết quả của request ghi trước — chỉ một giai đoạn bị xoá dù
-   *  bấm × một lần. */
-  const removeWholeChain = async (owner: string) => {
-    await api.basket.clear(owner)
+  /** Xoá MỘT chuỗi TRAKE (`chainIdx`) khỏi danh sách, không đụng các chuỗi
+   *  khác của `owner` lẫn `items` KIS/QA — dùng `remove_chain` (một write
+   *  atomic theo index), KHÔNG dùng `api.basket.clear()` như bản cũ từng làm
+   *  (bug thật: clear() xoá SẠCH giỏ của owner, kể cả items KIS/QA nếu owner
+   *  tình cờ còn giữ và các chuỗi TRAKE khác đang có). */
+  const removeWholeChain = async (owner: string, chainIdx: number) => {
+    await api.basket.removeChain(owner, chainIdx)
     reloadAllBaskets()
   }
 
-  // Giỏ hàng popover đã bỏ (2026-08-21) — team-strip giờ là nơi DUY NHẤT nộp
-  // DRES. Icon 🛒 chỉ còn phục vụ panel Sơ tuyển (CSV), nên chỉ hiện khi
-  // round1Mode bật; công tắc round1Mode vì vậy phải đứng RIÊNG, không còn
-  // nằm trong popover của icon 🛒 (trước đây bấm 🛒 rồi mới thấy 2 tab
-  // "Direct DRES"/"Prelim" để bật/tắt — giờ 🛒 không có gì để mở nếu chưa
-  // bật round1Mode trước).
-  useEffect(() => {
-    if (!round1Mode) setBasketOpen(false)
-  }, [round1Mode])
-  useEffect(() => {
-    if (basketOpen) reloadAllBaskets()
-  }, [basketOpen, reloadAllBaskets])
-
   const basketUI = (
     <>
-      <button
-        className={`round1-toggle ${round1Mode ? 'active' : ''}`}
-        onClick={() => setRound1Mode((v) => !v)}
-        title="Toggle Prelim (CSV) submission mode"
-      >
-        Prelim (CSV)
-      </button>
-      {round1Mode && (
-        <BasketTrigger label="" open={basketOpen} onToggle={() => setBasketOpen((v) => !v)} />
-      )}
-      {basketOpen && round1Mode && (
-        <Round1Panel
-          user={user}
-          task={task}
-          chains={chains}
-          onNotice={flash}
-          onClose={() => setBasketOpen(false)}
-          onViewFrame={(f) => {
-            setBasketOpen(false)
-            openInspect(f)
-          }}
-          reloadToken={round1Token}
-        />
-      )}
       {/* Nằm TRONG basketUI (không phải nhánh danh sách kết quả) để 🔍 của
           team-strip còn dùng được cả khi đang ở trang soi frame. */}
       {basketZoom && (
@@ -2328,6 +2684,11 @@ export default function App() {
           onClose={() => setBasketZoom(null)}
           ocrQuery={mergeText(rows.map((r) => r.ocr))}
           asrQuery={mergeText(rows.map((r) => r.asr))}
+          captionQuery={rowsQueryText(rows)}
+          onUseAsImageQuery={() => {
+            addImageRefToRow(Math.min(activeRow, rows.length - 1), basketZoom)
+            setBasketZoom(null)
+          }}
         />
       )}
     </>
@@ -2339,45 +2700,79 @@ export default function App() {
         {basketUI}
         <ShotViewer
           frame={inspecting}
-          task={round1Mode ? undefined : task}
-          onQuickSubmit={
-            round1Mode ? undefined : (f, answer) => directSubmit(f.video_id, f.frame_idx, answer)
-          }
+          task={task}
+          onQuickSubmit={(f, answer) => directSubmit(f.video_id, f.frame_idx, answer)}
           ocrQuery={mergeText(rows.map((r) => r.ocr))}
           asrQuery={mergeText(rows.map((r) => r.asr))}
+          captionQuery={rowsQueryText(rows)}
           onClose={closeInspect}
           onSubmitFrame={(f) => {
-            // Mở từ một mắt xích đang xem trước: "chọn frame" nghĩa là THAY
-            // đúng mắt xích đó trong bản xem trước, CHƯA chạm tới giỏ/danh
-            // sách — chỉ sửa lại candidate cục bộ, nên không cần phân biệt
-            // round1Mode ở đây (áp dụng cho cả hai đích ghi phía sau).
             if (editing?.kind === 'chain') {
               replaceStage(editing.chain, editing.stage, f)
               closeInspect()
               flash(`Changed frame for stage ${editing.stage + 1}`)
               return
             }
-            // Mở từ một giai đoạn đã có trong giỏ DRES: sửa thẳng giai đoạn
-            // đó — chỗ này chỉ mở được từ panel giỏ DRES (không có ở panel
-            // sơ tuyển), nên round1Mode không tác động.
             if (editing?.kind === 'basket-stage') {
-              setBasketStage(editing.stage, f)
+              setBasketStage(editing.owner, editing.chainIdx, editing.stage, f)
               closeInspect()
-              return
-            }
-            // ⚠️ Chốt "⚡ Chọn" thuần (không đang sửa gì) phải theo đúng chế
-            // độ đang mở — bug đã gặp thật: bấm chọn ở màn soi keyframe/frame
-            // lân cận luôn rơi vào giỏ DRES dù đang ở panel Sơ tuyển. Cùng
-            // luật với ⚡ trên lưới kết quả (frameCard/chainCard): round1Mode
-            // thì thêm MỘT frame vào danh sách, không phân biệt task.
-            if (round1Mode) {
-              round1Add({ video_id: f.video_id, frame_idx: f.frame_idx })
               return
             }
             if (task === 'trake') return
             setKisQaItem(f)
           }}
+          dragProps={frameDragProps}
         />
+        {/* Trang soi frame KHÔNG có `.query-row` (thay hẳn layout ngoài, xem
+            nhánh `if (inspecting)` — sidebar/basketUI vẫn còn nhưng phần
+            stage thì không) nên không có chỗ thả ảnh nào hiện sẵn. Ô nổi này
+            chỉ xuất hiện TRONG LÚC đang kéo thật (không phải khung tĩnh).
+            Nhiều giai đoạn thì KHÔNG đoán hộ "vô stage nào" (im lặng ghi vào
+            activeRow từng gây khó hiểu, theo phản hồi người dùng) — hiện một
+            ô thả RIÊNG cho từng số giai đoạn, người dùng tự chọn đích bằng
+            mắt, giống hệt số thứ tự nhỏ ở đầu mỗi `.query-row`. Chỉ 1 giai
+            đoạn thì khỏi cần chọn, còn đúng một ô chung. */}
+        {draggingFrame && (
+          <div className="image-drop-fallback">
+            {rows.length > 1 ? (
+              <>
+                <span>Drop into stage</span>
+                <div className="image-drop-fallback-stages">
+                  {rows.map((_, i) => (
+                    <div
+                      key={i}
+                      className="image-drop-fallback-stage"
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault()
+                        const raw = e.dataTransfer.getData('application/x-frame')
+                        if (!raw) return
+                        addImageRefToRow(i, JSON.parse(raw) as ImageQueryRef)
+                        setDraggingFrame(false)
+                      }}
+                    >
+                      {i + 1}
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div
+                className="image-drop-fallback-stage image-drop-fallback-solo"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  const raw = e.dataTransfer.getData('application/x-frame')
+                  if (!raw) return
+                  addImageRefToRow(0, JSON.parse(raw) as ImageQueryRef)
+                  setDraggingFrame(false)
+                }}
+              >
+                Drop to use as image query
+              </div>
+            )}
+          </div>
+        )}
         {notice && (
           <div className="toast">
             <CheckIcon />
@@ -2396,50 +2791,177 @@ export default function App() {
             trước đây mỗi ô Query/OCR/ASR tự có icon riêng, rối mắt). Bấm vào
             đây == Alt+M: thu vào đúng ô đang focus (toggleFocusedMic), dải
             chữ bên cạnh cho biết đang thu vào ô nào — ô đó cũng tự viền sáng
-            lên (.mic-active) để không phải nhìn chữ mới biết. */}
-        {VOICE_OK && (
-          <div className="mic-strip">
-            <button
-              type="button"
-              className={`mic-strip-btn ${recording ? 'recording' : ''}`}
-              title={
-                recording
-                  ? 'Listening — click to stop'
-                  : 'Click, then speak — fills the focused field'
-              }
-              onClick={toggleFocusedMic}
-            >
-              {recording ? <StopIcon /> : <MicIcon />}
-            </button>
-            <span>
-              {recording ? voiceTargetLabel(recording) : 'Mic'}
-            </span>
-          </div>
+            lên (.mic-active) để không phải nhìn chữ mới biết.
+            🗑 xoá giỏ cả team dời từ thanh kết quả sang ĐÂY (2026-09-16, theo
+            yêu cầu người dùng) — tách khỏi cụm KIS/Q&A/TRAKE hay bấm liên tục
+            để giảm rủi ro bấm nhầm một nút phá huỷ dữ liệu của cả 5 người.
+            Cột trái vắng người qua lại hơn hẳn thanh kết quả bên phải. Nằm
+            NGOÀI `{VOICE_OK && ...}` — phải luôn hiện bất kể trình duyệt có hỗ
+            trợ mic hay không. */}
+        <div className="mic-strip">
+          {VOICE_OK && (
+            <>
+              <button
+                type="button"
+                className={`mic-strip-btn ${recording ? 'recording' : ''}`}
+                title={
+                  recording
+                    ? 'Listening — click to stop'
+                    : 'Click, then speak — fills the focused field'
+                }
+                onClick={toggleFocusedMic}
+              >
+                {recording ? <StopIcon /> : <MicIcon />}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className={`mic-strip-btn text ${autoTranslate ? 'active' : ''}`}
+            title="Auto-translate & mix (Vietnamese + English): each query with diacritics is translated and blended with the original. ✨ still works when this is off."
+            aria-pressed={autoTranslate}
+            onClick={() => setAutoTranslate((v) => !v)}
+          >
+            VI+EN
+          </button>
+          <button
+            type="button"
+            className="mic-strip-btn text"
+            title="Set the DRES evaluation ID (empty = auto-detect the ACTIVE one)"
+            onClick={async () => {
+              const cur = await api.dresEvaluation()
+              const id = window.prompt('DRES evaluation ID (empty = auto)', cur.evaluation_id)
+              if (id !== null) await api.setDresEvaluation(id)
+            }}
+          >
+            EVAL
+          </button>
+          <button
+            type="button"
+            className={`mic-strip-btn text ${noteOpen ? 'active' : ''}`}
+            title="Shared team note"
+            aria-pressed={noteOpen}
+            onClick={() => setNoteOpen((v) => !v)}
+          >
+            NOTE
+          </button>
+          <button
+            type="button"
+            className={`clear-team-basket-button ${confirmClearTeam ? 'confirm' : ''}`}
+            onClick={clearAllTeamBaskets}
+            title={
+              confirmClearTeam
+                ? 'Click again to permanently clear EVERYONE\'s basket'
+                : `Clear basket for ALL team members (${KNOWN_USERS.join("/")}) — click twice`
+            }
+          >
+            {confirmClearTeam ? 'Sure?' : <TrashIcon />}
+          </button>
+        </div>
+
+        {noteOpen && (
+          <textarea
+            id="team-note"
+            className="team-note"
+            rows={2}
+            value={note}
+            placeholder="Note chung cho cả team"
+            onChange={(e) => {
+              const v = e.target.value
+              setNote(v)
+              window.clearTimeout(noteSave.current)
+              noteSave.current = window.setTimeout(() => api.setNote(v), 500)
+            }}
+          />
         )}
+
+        {/* Ô loại trừ: cùng khuôn hàng ảnh mẫu nhưng NGOÀI mọi `.query-row`
+            (thả vào `.query-row` là thành ảnh mẫu), đầu cột trái ngay trên ô Query —
+            cột này sticky nên cuộn kết quả tới đâu cũng thả được. */}
+        <div
+          className={`exclude-strip ${draggingFrame ? 'drop-ready' : ''} ${dragOverExclude ? 'drag-over' : ''}`}
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes('application/x-frame')) return
+            e.preventDefault()
+            setDragOverExclude(true)
+          }}
+          onDragLeave={() => setDragOverExclude(false)}
+          onDrop={(e) => {
+            const raw = e.dataTransfer.getData('application/x-frame')
+            if (!raw) return
+            e.preventDefault()
+            setDragOverExclude(false)
+            const { video_id, frame_idx } = JSON.parse(raw) as ImageQueryRef
+            setExcludeRefs((cur) =>
+              cur.some((x) => x.video_id === video_id && x.frame_idx === frame_idx)
+                ? cur
+                : [...cur, { video_id, frame_idx }],
+            )
+          }}
+        >
+          {excludeRefs.length === 0 ? (
+            <span className="image-query-hint">Exclude (drag intro/logo frame here)</span>
+          ) : (
+            excludeRefs.map((f) => {
+              const k = frameKey(f)
+              const ex = exclusions[k]
+              return (
+                <span className={`image-query-chip exclude-chip ${excludePreview === k ? 'active' : ''}`} key={k}>
+                  <img
+                    src={api.imageUrl(f.video_id, f.frame_idx, 120)}
+                    alt={k}
+                    title={`${k} — click to see the least-similar frames it hides`}
+                    onClick={() => setExcludePreview((v) => (v === k ? null : k))}
+                  />
+                  {ex && <b>−{ex.hidden}</b>}
+                  <button
+                    type="button"
+                    title="Stop excluding"
+                    onClick={() => {
+                      setExcludeRefs((cur) => cur.filter((x) => frameKey(x) !== k))
+                      setExcludePreview((v) => (v === k ? null : v))
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              )
+            })
+          )}
+          {excludePreview && exclusions[excludePreview] && (
+            <div className="exclude-preview">
+              <div>
+                {exclusions[excludePreview].edge.map(({ frame: e, score }) => (
+                  <figure key={frameKey(e)} title={frameKey(e)}>
+                    <img src={api.imageUrl(e.video_id, e.frame_idx, 240)} alt={frameKey(e)} />
+                    <figcaption>{score.toFixed(3)}</figcaption>
+                  </figure>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="structured-text-query">
           <div className="temporal-query-fields">
             {rows.map((r, i) => (
-              <div className="query-row" key={i}>
-                {rows.length > 1 && (
-                  <span className="row-head">
-                    <i>{i + 1}</i>
-                    <strong>{`Stage ${i + 1}`}</strong>
-                    <button
-                      type="button"
-                      className="row-remove"
-                      title="Delete this stage"
-                      onClick={() => {
-                        // 'row' in rec: bắt cả micro đang thu ở ô OCR/ASR của
-                        // giai đoạn bị xoá, không chỉ ô Query.
-                        stopVoiceIfRecording((rec) => 'row' in rec && rec.row >= i)
-                        setRows((c) => c.filter((_, j) => j !== i))
-                      }}
-                    >
-                      ×
-                    </button>
-                  </span>
-                )}
+              <div
+                className={`query-row ${draggingFrame && dragOverRow === i ? 'drag-over' : ''}`}
+                key={i}
+                onDragOver={(e) => {
+                  if (!e.dataTransfer.types.includes('application/x-frame')) return
+                  e.preventDefault()
+                  setDragOverRow(i)
+                }}
+                onDragLeave={() => setDragOverRow((v) => (v === i ? null : v))}
+                onDrop={(e) => {
+                  const raw = e.dataTransfer.getData('application/x-frame')
+                  if (!raw) return
+                  e.preventDefault()
+                  setDragOverRow(null)
+                  addImageRefToRow(i, JSON.parse(raw) as ImageQueryRef)
+                }}
+              >
                 {/* Ô Query và các ô gợi ý dùng CHUNG một khối: backend chấm
                     điểm chúng bình đẳng (soft_intersect), khác nhau chỉ là thụt
                     lề, nhãn và nút xoá. */}
@@ -2461,29 +2983,23 @@ export default function App() {
                             search()
                           }}
                           onFocus={() => onFieldFocus({ kind: 'line', row: i, line: j })}
-                          placeholder={
-                            j > 0
-                              ? 'Detail'
-                              : rows.length > 1
-                                ? `Moment ${i + 1}`
-                                : 'Query'
-                          }
+                          placeholder={j > 0 ? 'Detail' : 'Query'}
                         />
-                        {/* ✨ dịch ĐÚNG ô này sang tiếng Anh, giữ nguyên ý. */}
+                        {/* ✨ dịch ĐÚNG ô này sang tiếng Anh bằng model dịch tại chỗ */}
                         <button
                           type="button"
                           className="rewrite-btn"
                           disabled={l.loading || !l.text.trim()}
-                          title="Gemini translates to English, keeps the meaning — click a sentence to fill this box"
+                          title="Translate to English (local model) — click a sentence to fill this box"
                           onClick={async () => {
                             patchLine(i, j, { loading: true })
                             try {
                               const d = await api.rewrite(l.text.trim())
                               patchLine(i, j, { variants: d.queries, loading: false })
-                              if (!d.queries.length) flash("Gemini couldn't rewrite this sentence")
+                              if (!d.queries.length) flash("Translation failed — model may not be loaded")
                             } catch {
                               patchLine(i, j, { loading: false })
-                              flash('Gemini call failed')
+                              flash('Translation call failed')
                             }
                           }}
                         >
@@ -2506,6 +3022,27 @@ export default function App() {
                             ×
                           </button>
                         )}
+                        {/* Xoá CẢ giai đoạn — chỉ ở ô Query (j===0), cùng
+                            khuôn/màu với × xoá "Detail" (`.hint-remove`) ngay
+                            trên, không phải style nổi tối màu như trước (theo
+                            phản hồi người dùng "che mất nút kia, màu không ăn
+                            nhập") — chỉ khác class để phân biệt hành động lớn
+                            hơn (xoá cả stage) khỏi hành động nhỏ (xoá 1 câu). */}
+                        {j === 0 && rows.length > 1 && (
+                          <button
+                            type="button"
+                            className="stage-remove"
+                            title="Delete this stage"
+                            onClick={() => {
+                              // 'row' in rec: bắt cả micro đang thu ở ô
+                              // OCR/ASR của giai đoạn bị xoá, không chỉ Query.
+                              stopVoiceIfRecording((rec) => 'row' in rec && rec.row >= i)
+                              setRows((c) => c.filter((_, k) => k !== i))
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
                         {/* "+" gọn — thêm một câu nữa tả CÙNG cảnh này (khác
                             "+ Stage": không phải mốc thời gian mới). Chỉ hiện
                             ở dòng cuối, ngay cạnh chỗ đang gõ, không còn là
@@ -2521,6 +3058,12 @@ export default function App() {
                           </button>
                         )}
                       </div>
+
+                      {translations[l.text.trim()] && (
+                        <div className="auto-translation" title="Blended into this query's search vector">
+                          EN: {translations[l.text.trim()]}
+                        </div>
+                      )}
 
                       {l.variants.length > 0 && (
                         <div className="variant-picker">
@@ -2577,6 +3120,26 @@ export default function App() {
                     onFocusField={() => onVideoFieldFocus(i)}
                   />
                 </div>
+
+                {/* Ảnh mẫu — không có khung "kéo vào đây" riêng (theo yêu cầu
+                    người dùng): thả TRỰC TIẾP vào bất kỳ đâu trong stage này,
+                    xem onDrop ở .query-row. Hàng này chỉ HIỂN THỊ chip đã có
+                    (hoặc gợi ý mờ khi trống), cùng khuôn cao/viền như OCR/ASR
+                    để cả stage đọc như MỘT danh sách filter đồng nhất. */}
+                <div className="image-query-row">
+                  {r.imageRefs.length === 0 ? (
+                    <span className="image-query-hint">Image (drag frame here)</span>
+                  ) : (
+                    r.imageRefs.map((f, fi) => (
+                      <span className="image-query-chip" key={frameKey(f)}>
+                        <img src={api.imageUrl(f.video_id, f.frame_idx, 120)} alt={`${f.video_id} ${f.frame_idx}`} />
+                        <button type="button" onClick={() => removeImageRefFromRow(i, fi)} title="Remove">
+                          ×
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
               </div>
             ))}
             <div className="stage-actions">
@@ -2621,102 +3184,115 @@ export default function App() {
         {/* Dải hoạt động của team — ĐỘC LẬP với kết quả tìm hiện tại, và từ
             2026-08-21 là nơi DUY NHẤT để nộp DRES (giỏ hàng popover đã bỏ).
             Click một ảnh mở Inspector y hệt bấm một kết quả tìm bình thường. */}
-        {(teamPicks.kisQa.length > 0 || teamPicks.trakeGroups.length > 0) && (
+        {teamPicks.entries.length > 0 && (
           <div className="team-strip">
             <div className="team-strip-row">
               {/* Một khuôn DUY NHẤT cho cả KIS/QA lẫn TRAKE: header (tên +
                   hành động cho CẢ khối) + .chain-frames (từng ảnh riêng) —
                   tái dùng nguyên .chain-row của chainCard ở lưới kết quả
                   chính, không bịa layout mới. KIS/QA là trường hợp 1 ảnh của
-                  cùng khuôn đó, không phải một dạng thẻ khác. */}
-              {teamPicks.kisQa.map((p, idx) => (
-                <article
-                  key={`kq${idx}`}
-                  className={`chain-row team-strip-item ${p.submitted ? 'pick-submitted' : ''}`}
-                >
-                  <header>
-                    <b>{p.user}</b>
-                    {p.submitted && <SubmittedTag />}
-                    <div className="chain-row-actions">
-                      {task !== 'trake' && (
-                        <QuickSubmitButton
-                          task={task}
-                          onSubmit={(answer) => directSubmit(p.frame.video_id, p.frame.frame_idx, answer)}
-                        />
-                      )}
-                      <button
-                        className="select-button team-remove-chain"
-                        title={`Remove ${p.user}'s pick`}
-                        onClick={() =>
-                          api.basket
-                            .removeItem(p.user, { video_id: p.frame.video_id, frame_idx: p.frame.frame_idx })
-                            .then(reloadAllBaskets)
-                            .catch(() => {})
-                        }
-                      >
-                        <XIcon />
-                      </button>
-                    </div>
-                  </header>
-                  <div className="chain-frames">
-                    {(() => {
-                      const v = verdictOf(p.frame.video_id, p.frame.frame_idx)
-                      return (
+                  cùng khuôn đó, không phải một dạng thẻ khác.
+
+                  MỘT `.map()` duy nhất trên `entries` (đã sắp theo `added_at`
+                  giảm dần, mới nhất trước) — không phải kisQa rồi trakeGroups
+                  nối tiếp như trước (2026-09-15, theo yêu cầu người dùng
+                  "muốn hiện theo thời gian, đang theo thứ tự theo người"):
+                  DOM phải theo
+                  ĐÚNG thứ tự entries thì mới interleave được 2 loại card
+                  theo thời gian thật, tách map ra sẽ luôn ra "mọi kisQa rồi
+                  mới tới mọi trake" bất kể thời gian. */}
+              {teamPicks.entries.map((e, idx) => {
+                if (e.kind === 'kisqa') {
+                  const p = e.p
+                  return (
                     <article
-                      className={`result-card ${p.dup ? `dup-${p.dup}` : ''} ${v ? VERDICT_BADGE[v.verdict].cls : ''}`}
-                      onClick={() => openInspect(p.frame)}
-                      title={
-                        v
-                          ? `${VERDICT_BADGE[v.verdict].label} — nộp bởi ${v.user}`
-                          : p.dup === 'frame'
-                            ? 'Same video AND frame as another pick'
-                            : p.dup === 'video'
-                              ? 'Same video as another pick'
-                              : 'Click to browse source frames around here'
-                      }
+                      key={`kq${idx}`}
+                      className={`chain-row team-strip-item ${p.submitted ? 'pick-submitted' : ''} ${verdictOf(p.frame.video_id, p.frame.frame_idx) ? VERDICT_BADGE[verdictOf(p.frame.video_id, p.frame.frame_idx)!.verdict].cls : ''}`}
                     >
-                      <ZoomButton onZoom={() => setZoomed({ frame: p.frame, stage: 0 })} />
-                      <FrameImage frame={p.frame} alt={`${p.frame.video_id} ${p.frame.frame_idx}`} />
-                      {v && <VerdictTag v={v} />}
-                      <div className="card-meta">
-                        <b>{p.frame.video_id}</b>
-                        <span>{p.frame.frame_idx}</span>
+                      <header>
+                        <b>{p.user}</b>
+                        {!verdictOf(p.frame.video_id, p.frame.frame_idx) && p.submitted && <SubmittedTag />}
+                        <div className="chain-row-actions">
+                                                  <QuickSubmitButton
+                              task={task}
+                              onSubmit={(answer) => directSubmit(p.frame.video_id, p.frame.frame_idx, answer)}
+                            />
+                          <button
+                            className="select-button team-remove-chain"
+                            title={`Remove ${p.user}'s pick`}
+                            onClick={() =>
+                              api.basket
+                                .removeItem(p.user, { video_id: p.frame.video_id, frame_idx: p.frame.frame_idx })
+                                .then(reloadAllBaskets)
+                                .catch(() => {})
+                            }
+                          >
+                            <XIcon />
+                          </button>
+                        </div>
+                      </header>
+                      <div className="chain-frames">
+                        {(() => {
+                          const v = verdictOf(p.frame.video_id, p.frame.frame_idx)
+                          return (
+                        <article
+                          className={`result-card ${p.dup ? `dup-${p.dup}` : ''} ${v ? VERDICT_BADGE[v.verdict].cls : ''}`}
+                          onClick={() => openInspect(p.frame)}
+                          title={
+                            v
+                              ? `${VERDICT_BADGE[v.verdict].label} — by ${v.user}`
+                              : p.dup === 'frame'
+                                ? 'Same video AND frame as another pick'
+                                : p.dup === 'video'
+                                  ? 'Same video as another pick'
+                                  : 'Click to browse source frames around here'
+                          }
+                          {...frameDragProps(p.frame)}
+                        >
+                          <ZoomButton onZoom={() => setZoomed({ frame: p.frame, stage: 0, chain: -1 })} />
+                          <FrameImage frame={p.frame} alt={`${p.frame.video_id} ${p.frame.frame_idx}`} />
+                          <div className="card-meta">
+                            <b>{p.frame.video_id}</b>
+                            <span>{p.frame.frame_idx}</span>
+                          </div>
+                        </article>
+                          )
+                        })()}
                       </div>
                     </article>
-                      )
-                    })()}
-                  </div>
-                </article>
-              ))}
-              {teamPicks.trakeGroups.map((g) => {
+                  )
+                }
+                const g = e.g
                 const filled = g.stages.filter((f) => f != null).length
+                // Stage phải điền liền từ đầu: có khung trống nằm trước khung đã điền thì chưa nộp được.
+                const gap = g.stages.some((f, i) => f == null && g.stages.slice(i + 1).some((x) => x != null))
                 return (
                   <article
-                    key={`tk${g.user}`}
-                    className={`chain-row team-strip-item ${g.submitted ? 'pick-submitted' : ''}`}
+                    key={`tk${g.user}-${g.chainIdx}`}
+                    className={`chain-row team-strip-item ${g.submitted ? 'pick-submitted' : ''} ${chainVerdict(g.stages) ? VERDICT_BADGE[chainVerdict(g.stages)!.verdict].cls : ''}`}
                   >
                     <header>
                       <b>
                         {g.user} <span>{g.video_id}</span>
                       </b>
-                      {g.submitted && <SubmittedTag />}
+                      {!chainVerdict(g.stages) && g.submitted && <SubmittedTag />}
                       <div className="chain-row-actions">
                         <button
                           className="submit-dres-button"
-                          disabled={filled < g.stages.length}
+                          disabled={filled === 0 || gap}
                           title={
-                            filled < g.stages.length
-                              ? 'All stages must be filled before submitting the chain'
-                              : `Submit ${g.user}'s chain to DRES`
+                            gap
+                              ? 'Fill stages in order — an empty stage sits before a filled one'
+                              : `Submit ${g.user}'s chain to DRES — empty trailing slots are skipped`
                           }
-                          onClick={() => submitTeamChain(g.user, g.stages.length)}
+                          onClick={() => submitTeamChain(g.user, g.chainIdx)}
                         >
                           <RocketIcon />
                         </button>
                         <button
                           className="select-button team-remove-chain"
                           title={`Remove ${g.user}'s whole chain`}
-                          onClick={() => removeWholeChain(g.user)}
+                          onClick={() => removeWholeChain(g.user, g.chainIdx)}
                         >
                           <XIcon />
                         </button>
@@ -2729,54 +3305,73 @@ export default function App() {
                         <article
                           key={si}
                           className={`result-card ${g.dup[si] ? `dup-${g.dup[si]}` : ''} ${v ? VERDICT_BADGE[v.verdict].cls : ''}`}
-                          onClick={f ? () => openInspect(f) : undefined}
-                          title={v ? `${VERDICT_BADGE[v.verdict].label} — nộp bởi ${v.user}` : undefined}
+                            onClick={() => {
+                              if (f) return openInspect(f)
+                              // Khung trống: mở soi ở giai đoạn đã điền gần nhất (cùng video) để chọn frame cho đúng vị trí này.
+                              setEditing({ kind: 'basket-stage', owner: g.user, chainIdx: g.chainIdx, stage: si })
+                              openInspect(g.stages.find((x) => x != null)!)
+                            }}
+                          title={v ? `${VERDICT_BADGE[v.verdict].label} — by ${v.user}` : undefined}
+                          {...(f ? frameDragProps(f) : {})}
                         >
                           {f ? (
                             <>
-                              <ZoomButton onZoom={() => setZoomed({ frame: f, stage: si })} />
+                              <ZoomButton onZoom={() => setZoomed({ frame: f, stage: si, chain: -1 })} />
                               <FrameImage frame={f} alt={`stage ${si + 1}`} />
-                              {v && <VerdictTag v={v} />}
                               <div className="card-meta">
                                 <b>Stage {si + 1}</b>
                                 <span>{f.frame_idx}</span>
                               </div>
                               <div className="card-actions">
-                                {/* Sửa nội dung một giai đoạn — chỉ cho chính chủ,
-                                    người khác chỉ xem/nộp (đã chốt với người dùng). */}
-                                {g.user === user && (
-                                  <button
-                                    className="select-button"
-                                    title="Browse and re-pick a frame for this stage"
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      setEditing({ kind: 'basket-stage', stage: si })
-                                      openInspect(f)
-                                    }}
-                                  >
-                                    <PencilIcon />
-                                  </button>
-                                )}
+                                {/* Ai cũng sửa được giai đoạn của bất kỳ ai — ghi thẳng vào giỏ của `g.user`. */}
+                                <button
+                                  className="select-button"
+                                  title={`Browse and re-pick a frame for ${g.user}'s stage ${si + 1}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setEditing({ kind: 'basket-stage', owner: g.user, chainIdx: g.chainIdx, stage: si })
+                                    openInspect(f)
+                                  }}
+                                >
+                                  <PencilIcon />
+                                </button>
+                                <button
+                                  className="select-button"
+                                  title={`Clear ${g.user}'s stage ${si + 1} (other stages stay)`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    api.basket.removeChainStage(g.user, g.chainIdx, si).then(reloadAllBaskets).catch(() => {})
+                                  }}
+                                >
+                                  <XIcon />
+                                </button>
                                 {/* Nộp NGAY một mình frame này (bỏ qua cả chuỗi) — giống
                                     hệt nút 🚀 trên mỗi giai đoạn ở chainCard lưới kết quả
-                                    chính; ẩn khi đang nộp theo TRAKE vì một frame lẻ
-                                    không tự nộp được ở định dạng đó (đã có "Submit chain"
-                                    riêng cho việc đó). Ai cũng bấm được, không riêng
+                                    chính; ở TRAKE nộp thẳng `TR-<video>-<frame>`. Ai cũng bấm được, không riêng
                                     chính chủ — cùng luật với 🚀/× ở header. */}
-                                {task !== 'trake' && (
                                   <QuickSubmitButton
                                     task={task}
                                     onSubmit={(answer) => directSubmit(f.video_id, f.frame_idx, answer)}
                                   />
-                                )}
                               </div>
                             </>
                           ) : (
-                            <div className="team-chain-stage-empty">S{si + 1} · not selected</div>
+                            <div className="team-chain-stage-empty" title="Click to pick a frame for this stage">
+                              + S{si + 1} · pick frame
+                            </div>
                           )}
                         </article>
                         )
                       })}
+                      {g.stages.length < trakeMaxSlots && (
+                        <button
+                          className="team-chain-stage-reveal"
+                          title={`Open one more empty stage for ${g.user}'s chain (max ${trakeMaxSlots})`}
+                          onClick={() => revealTrakeStage(g.user, g.chainIdx)}
+                        >
+                          +
+                        </button>
+                      )}
                     </div>
                   </article>
                 )
@@ -2786,7 +3381,12 @@ export default function App() {
         )}
 
         <div className="stage-tabs">
-          <button className="active">{`${chains.length} results / ${total}`}</button>
+          <button className="active">{comparison ? 'ASR comparison' : `${ASR_LABELS[responseMode]} · ${chains.length} results / ${total}`}</button>
+          <label className="asr-mode-select">ASR ranking
+            <select aria-label="ASR ranking" value={asrSelection} onChange={e => setAsrSelection(e.target.value as AsrMode | 'all')}>
+              {[...ASR_MODES, 'all' as const].map(mode => <option key={mode} value={mode}>{ASR_LABELS[mode]}</option>)}
+            </select>
+          </label>
           {/* "Nộp theo" — chuyển từ panel giỏ lên đây (2026-08-20, theo yêu
               cầu người dùng), cùng hàng với số kết quả. Vẫn ĐÚNG MỘT nơi ghi
               (`changeTask`), giỏ không còn dựng lại control này nữa. */}
@@ -2813,8 +3413,8 @@ export default function App() {
               className="dres-task-hint"
               title={
                 dresTask.kind
-                  ? `DRES đang chạy "${dresTask.name}" (${dresTask.kind.toUpperCase()}) — bấm ${dresTask.kind.toUpperCase()} ở trên nếu muốn khớp`
-                  : `DRES đang chạy "${dresTask.name}" — chưa nhận ra định dạng, tự kiểm tra`
+                  ? `DRES is running "${dresTask.name}" (${dresTask.kind.toUpperCase()}) — click ${dresTask.kind.toUpperCase()} above to match`
+                  : `DRES is running "${dresTask.name}" — unknown format, check manually`
               }
             >
               DRES: {dresTask.name}
@@ -2823,6 +3423,7 @@ export default function App() {
           )}
           <button
             className={`group-toggle ${groupByVideo ? 'active' : ''}`}
+            disabled={comparison !== null}
             onClick={() => setGroupByVideo((v) => !v)}
             title="One block per video. Multiple stages lay out as a matrix: row = stage, column = a candidate chain"
           >
@@ -2830,7 +3431,40 @@ export default function App() {
           </button>
         </div>
 
-        {groupByVideo ? (
+        {comparison ? (
+          <div className="asr-compare-scroll" role="region" aria-label="ASR ranking comparison" tabIndex={0}>
+            <div className="asr-compare-grid">
+              {columnRanges.map(range => (
+                <header className="asr-compare-header" key={`${range.mode}-header`}>
+                  <b>{ASR_LABELS[range.mode]}</b>
+                </header>
+              ))}
+              {Array.from({ length: comparisonRankCount }, (_, rank) => columnRanges.map(range => {
+                const ci = range.start + rank
+                const chain = ci < range.end ? chains[ci] : null
+                // Nhập tay theo mode + danh tính frame, không lấy transcript từ API.
+                const transcriptKey = chain ? `${range.mode}:${chain.frames.map(frameKey).join(',')}` : ''
+                return (
+                  <div className="asr-compare-cell" key={`${range.mode}-${rank}`}>
+                    {chain ? (
+                      <>
+                        {chainCard(chain, ci)}
+                        <textarea
+                          className="asr-compare-transcript"
+                          aria-label={`${ASR_LABELS[range.mode]} transcript ${rank + 1}`}
+                          placeholder="Transcript…"
+                          rows={3}
+                          value={comparisonTranscripts[transcriptKey] ?? ''}
+                          onChange={e => setComparisonTranscripts(previous => ({ ...previous, [transcriptKey]: e.target.value }))}
+                        />
+                      </>
+                    ) : <span className="asr-compare-empty">—</span>}
+                  </div>
+                )
+              }))}
+            </div>
+          </div>
+        ) : groupByVideo ? (
           <div className="video-group-list">
             {videoGroups.map((group) => {
               // Mọi chuỗi của một video có ĐÚNG N frame (align_video loại video
@@ -2871,6 +3505,15 @@ export default function App() {
         ) : (
           <div className="chain-list">{chains.map(chainCard)}</div>
         )}
+
+        {/* Chỉ để DUYỆT tìm ảnh đúng khi nó rớt ngoài top 100 — hạng đó không
+            bao giờ tính điểm (xem `runSearch`/`loadMore`), nên ẩn hẳn nút này
+            nếu không còn gì thêm để xem. */}
+        {chains.length > 0 && (comparison ? columnRanges.some(r => r.end - r.start < comparison.results[r.mode].total) : chains.length < total) && (
+          <button className="load-more-button" onClick={loadMore} disabled={loading}>
+            {loading ? 'Loading…' : comparison ? 'Load 100 more per method (past top 100)' : `Load 100 more (${total - chains.length} left, past top 100 — won't score)`}
+          </button>
+        )}
       </section>
 
       {zoomed && (
@@ -2878,22 +3521,16 @@ export default function App() {
           videoId={zoomed.frame.video_id}
           frameIdx={zoomed.frame.frame_idx}
           onClose={() => setZoomed(null)}
-          // Cùng luật với ⚡ trên lưới kết quả: round1Mode thêm MỘT frame vào
-          // danh sách sơ tuyển (không phân biệt task), không thì mới đi
-          // đường DRES cũ (ẩn ở TRAKE — một frame lẻ không tự là đáp án).
-          onSelect={
-            round1Mode
-              ? () => round1Add({ video_id: zoomed.frame.video_id, frame_idx: zoomed.frame.frame_idx })
-              : task === 'trake'
-                ? undefined
-                : () => setKisQaItem(zoomed.frame)
-          }
-          // 🚀 nộp nhanh là hành động DRES-only (nộp thẳng, không có khái
-          // niệm "nộp nhanh vào CSV") — ẩn hẳn khi đang ở panel sơ tuyển.
-          task={round1Mode ? undefined : task === 'trake' ? undefined : task}
+          onSelect={() => (task === 'trake' ? addTrakeFrame(zoomed.frame) : setKisQaItem(zoomed.frame))}
+          task={task}
           onDirectSubmit={(answer) => directSubmit(zoomed.frame.video_id, zoomed.frame.frame_idx, answer)}
           ocrQuery={usedRows()[zoomed.stage]?.ocr}
           asrQuery={usedRows()[zoomed.stage]?.asr}
+          captionQuery={rowsQueryText(usedRows().slice(zoomed.stage, zoomed.stage + 1))}
+          onUseAsImageQuery={() => {
+            addImageRefToRow(Math.min(zoomed.stage, rows.length - 1), zoomed.frame)
+            setZoomed(null)
+          }}
         />
       )}
 

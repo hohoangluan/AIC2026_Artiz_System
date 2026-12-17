@@ -9,9 +9,17 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+from config import settings
+from core import vfr_pts
 from core import video as video_util
 from core.context import Context, get_context
 from core.schemas import FrameInfo, FrameRef
+
+
+def _time_s(video_id: str, frame_idx: int, fps: float) -> float:
+    """N001–N100 là VFR: frame_idx/fps sai, dùng pts thật khi có (§vfr_pts)."""
+    ms = vfr_pts.pts_ms(video_id, frame_idx)
+    return round(ms / 1000, 3) if ms is not None else round(frame_idx / fps, 3)
 
 router = APIRouter(prefix="/frame", tags=["inspect"])
 
@@ -81,7 +89,7 @@ def neighbors(
         center=frame_idx,
         total_frames=total,
         fps=fps,
-        frames=[NeighborFrame(frame_idx=i, time_s=round(i / fps, 3)) for i in idxs],
+        frames=[NeighborFrame(frame_idx=i, time_s=_time_s(video_id, i, fps)) for i in idxs],
     )
 
 
@@ -100,7 +108,7 @@ def keyframes(video_id: str, ctx: Context = Depends(get_context)) -> NeighborsRe
         center=idxs[0] if idxs else 0,
         total_frames=len(idxs),
         fps=fps,
-        frames=[NeighborFrame(frame_idx=i, time_s=round(i / fps, 3)) for i in idxs],
+        frames=[NeighborFrame(frame_idx=i, time_s=_time_s(video_id, i, fps)) for i in idxs],
     )
 
 
@@ -112,36 +120,15 @@ def frame_video(video_id: str):
     giây bất kỳ mà không phải tải hết (file trung vị 71 MB, lớn nhất 341 MB).
     Video là H.264/AAC nên phát được thẳng bằng thẻ <video>, không phải chuyển mã.
     """
-    path = video_util.video_path(video_id)
+    path = video_util.playback_path(video_id)
     if path is None:
         raise HTTPException(404, "Khong co file mp4 cua %s" % video_id)
     return FileResponse(
         str(path),
+        # .mov của N* cũng là H.264 trong container ISO-BMFF: khai video/mp4 để Chrome
+        # chịu phát (video/quicktime thì Chrome từ chối).
         media_type="video/mp4",
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
-
-
-@router.get("/hls/{video_id}/{filename}")
-def frame_hls(video_id: str, filename: str):
-    """Phát file HLS build sẵn (m3u8/init.mp4/segment .m4s) của một video.
-
-    Chỉ tồn tại cho video đã có trong bộ HLS (`video_util.hls_dir`); UI tự lùi
-    về /frame/video (mp4 nguyên file) khi thiếu — xem AGENTS.md §5.
-    """
-    if "/" in filename or ".." in filename:
-        raise HTTPException(400, "Ten file khong hop le")
-    d = video_util.hls_dir(video_id)
-    if d is None:
-        raise HTTPException(404, "Khong co HLS cua %s" % video_id)
-    path = d / filename
-    if not path.is_file():
-        raise HTTPException(404, "Khong co file %s" % filename)
-    media_type = "application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/mp4"
-    return FileResponse(
-        str(path),
-        media_type=media_type,
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "public, max-age=2592000"},
     )
 
 
@@ -164,27 +151,40 @@ def frame_image(
 
     `w` cho lưới ô nhỏ (kết quả tìm kiếm, ALL KEYFRAMES,...): ảnh gốc 1280x720
     nặng hơn nhiều so với ô hiển thị thực tế — xem `video_util.get_thumbnail`.
+    `w == THUMB_WIDTH` mà keyframe đã có thumbnail tạo sẵn (make_thumbs.py) thì
+    trả thẳng file, không đụng Mongo lẫn CPU.
     Không truyền `w` (ZoomView, xem video) thì trả nguyên ảnh gốc như cũ.
     """
+    if w == settings.THUMB_WIDTH:
+        thumb = video_util.read_thumb(video_id, frame_idx)
+        if thumb is not None:
+            return Response(
+                content=thumb,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "public, max-age=2592000, immutable"},
+            )
+
     path = ctx.mongo.resolve_image_path(video_id, frame_idx)
     if path is not None:
         if w is None:
             return FileResponse(
                 str(path),
                 media_type="image/jpeg",
-                headers={"Cache-Control": "public, max-age=86400, immutable"},
+                headers={"Cache-Control": "public, max-age=2592000, immutable"},
             )
         data = video_util.get_thumbnail(video_id, frame_idx, w, path.read_bytes())
+    elif w == settings.THUMB_WIDTH:
+        data = video_util.get_grid_thumb(video_id, frame_idx)
     else:
         data = video_util.get_jpeg(video_id, frame_idx)
-        if data is None:
-            raise HTTPException(404, "Khong doc duoc frame %s:%d" % (video_id, frame_idx))
-        if w is not None:
+        if data is not None and w is not None:
             data = video_util.get_thumbnail(video_id, frame_idx, w, data)
+    if data is None:
+        raise HTTPException(404, "Khong doc duoc frame %s:%d" % (video_id, frame_idx))
 
     # Ảnh của một frame cố định không bao giờ đổi -> cho trình duyệt cache luôn.
     return Response(
         content=data,
         media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400, immutable"},
+        headers={"Cache-Control": "public, max-age=2592000, immutable"},
     )

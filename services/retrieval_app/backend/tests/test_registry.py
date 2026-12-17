@@ -7,8 +7,8 @@ import pytest
 from core.models.registry import available, get_encoder
 
 
-def test_chi_con_siglip2_duoc_dang_ky():
-    assert available() == ["siglip2"]
+def test_siglip2_va_hai_encoder_caption_duoc_dang_ky():
+    assert available() == ["bge", "siglip2", "viemb"]
 
 
 def test_siglip_goc_khong_con_load_duoc():

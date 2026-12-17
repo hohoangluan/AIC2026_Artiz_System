@@ -27,7 +27,7 @@ def has_key():
         pytest.skip("Chua dat GEMINI_API_KEY")
 
 
-# ── Nhóm degrade: không cần API key ──────────────────────────────────────
+# ── Không cần API key ─────────────────────────────────────────────────────
 
 def test_search_khong_dung_gemini(live):
     """Đường tìm kiếm phải chạy được với một client Gemini hỏng hoàn toàn.
@@ -49,44 +49,6 @@ def test_search_khong_dung_gemini(live):
         live.gemini = saved
 
 
-def test_thieu_api_key_thi_lui_ve_model_dich(live, monkeypatch):
-    """Không key -> không gọi Gemini -> lùi thẳng sang model dịch tại chỗ.
-
-    Model dịch bị thay bằng hàm giả: test này khoá LUẬT LÙI, không phải chất
-    lượng bản dịch, và nạp envit5 ở đây tốn 1 GB VRAM của máy dùng chung.
-    """
-    import core.llm.rewrite as rw
-    from core.llm.gemini import GeminiClient
-    from core.llm.rewrite import rewrite_queries
-
-    monkeypatch.setattr(rw, "translate_or_none", lambda t: "a green sports field")
-    client = GeminiClient(api_key="")
-    assert not client.available()
-    assert rewrite_queries("mot san co xanh", client, None, "m", n=3) == ["a green sports field"]
-
-
-def test_gemini_loi_mang_thi_nuot_loi_va_lui(live, monkeypatch):
-    """Key sai -> API trả 4xx -> client nuốt lỗi, rewrite lùi về model dịch."""
-    import core.llm.rewrite as rw
-    from core.llm.gemini import GeminiClient
-    from core.llm.rewrite import rewrite_queries
-
-    monkeypatch.setattr(rw, "translate_or_none", lambda t: "a green sports field")
-    client = GeminiClient(api_key="khoa-sai-hoan-toan", timeout=10)
-    assert rewrite_queries("mot san co xanh", client, None, "m", n=3) == ["a green sports field"]
-
-
-def test_ca_hai_duong_hong_thi_tra_none(live, monkeypatch):
-    """Model dịch cũng hỏng (hết VRAM) -> None để UI báo và giữ nguyên câu gốc."""
-    import core.llm.rewrite as rw
-    from core.llm.gemini import GeminiClient
-    from core.llm.rewrite import rewrite_queries
-
-    monkeypatch.setattr(rw, "translate_or_none", lambda t: None)
-    client = GeminiClient(api_key="")
-    assert rewrite_queries("mot san co xanh", client, None, "m", n=3) is None
-
-
 def test_llm_cache_ghi_va_doc_duoc(live):
     key = live.llm_cache.key("m", "test", "payload")
     live.llm_cache.put(key, ["a", "b"])
@@ -94,21 +56,20 @@ def test_llm_cache_ghi_va_doc_duoc(live):
     live.llm_cache.col.delete_one({"_id": key})
 
 
-# ── Nhóm gemini: cần API key ─────────────────────────────────────────────
+# ── Rewrite = model dịch tại chỗ (cần GPU); VQA bên dưới cần API key ──────
 
-def test_rewrite_that_tra_tieng_anh(live, has_key):
+def test_rewrite_that_tra_tieng_anh(live):
     from core.llm.rewrite import rewrite_queries
 
-    model = live.llm_model("rewriter")
-    out = rewrite_queries(QUERY_VI, live.gemini, live.llm_cache, model, n=3)
-    assert out and len(out) <= 3
+    out = rewrite_queries(QUERY_VI)
+    assert out and len(out) == 1
     for q in out:
         assert q.strip()
         # Không còn dấu tiếng Việt nghĩa là đã dịch sang tiếng Anh.
         assert not any(ch in q for ch in "ăâđêôơưàáảãạ"), q
 
 
-def test_rewrite_cai_thien_thu_hang_cua_frame_dung(live, has_key):
+def test_rewrite_cai_thien_thu_hang_cua_frame_dung(live):
     """Phép đo có ý nghĩa duy nhất: rewrite có kéo frame đúng lên cao hơn không.
 
     Không ghim cứng một frame_idx: corpus đang được nạp thêm, frame nào đứng đầu
@@ -130,8 +91,7 @@ def test_rewrite_cai_thien_thu_hang_cua_frame_dung(live, has_key):
     assert anchor, "Khong lay duoc moc de do"
     target = (anchor[0].video_id, anchor[0].frames[0].frame_idx)
 
-    model = live.llm_model("rewriter")
-    rewritten = rewrite_queries(QUERY_VI, live.gemini, live.llm_cache, model, n=3)
+    rewritten = rewrite_queries(QUERY_VI)
     assert rewritten, "Rewrite that bai, khong do duoc"
 
     def rank_of(queries):

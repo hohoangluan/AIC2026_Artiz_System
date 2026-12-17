@@ -15,6 +15,9 @@ services:
       # trong container rootless Docker và không route được ra host. Backend đã
       # bật CORS "*". Để trống thì UI tự suy ra <hostname đang mở UI>:8445.
       VITE_API_BASE: ${VITE_API_BASE:-}
+      # Ảnh keyframe có thể tách sang media server local riêng. Để trống = cùng
+      # VITE_API_BASE (hành vi mặc định, không đổi).
+      VITE_MEDIA_BASE: ${VITE_MEDIA_BASE:-}
     volumes:
       - ./src:/app/src
       - ./index.html:/app/index.html

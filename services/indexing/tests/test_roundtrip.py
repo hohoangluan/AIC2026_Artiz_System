@@ -20,7 +20,7 @@ def test_full_roundtrip(clean_mongo, cfg, tmp_path):
                            "image_path": f"/{kfid}.jpg"})
         w.enrich_frame(kfid, objects={"person": 1}, ocr_text="tin", caption="cap")
 
-    vecs = np.random.rand(2, 1152).astype(np.float32)
+    vecs = np.random.rand(2, 1024).astype(np.float32)
     vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
     np.save(tmp_path / "v001.npy", vecs)
     (tmp_path / "v001_ids.json").write_text(json.dumps(ids))
@@ -31,7 +31,7 @@ def test_full_roundtrip(clean_mongo, cfg, tmp_path):
     mv.drop_all(); mv.create_collections()
 
     n_es = ElasticIndexer(clean_mongo, es).index_video("v001")
-    n_mv = MilvusIndexer(clean_mongo, mv).index_video("v001", "siglip2", str(tmp_path))
+    n_mv = MilvusIndexer(clean_mongo, mv).index_video("v001", "beit3", str(tmp_path))
 
     assert n_es == 2
     assert n_mv == 2

@@ -8,7 +8,7 @@ from indexdb.milvus_indexer import MilvusIndexer
 @pytest.fixture
 def emb_files(tmp_path):
     ids = ["v001_f0001", "v001_f0002"]
-    vecs = np.random.rand(2, 1152).astype(np.float32)
+    vecs = np.random.rand(2, 1024).astype(np.float32)
     vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
     np.save(tmp_path / "v001.npy", vecs)
     (tmp_path / "v001_ids.json").write_text(json.dumps(ids))
@@ -31,9 +31,9 @@ def setup(clean_mongo, cfg, emb_files):
 def test_index_video_inserts(setup):
     clean_mongo, mv, emb_dir = setup
     indexer = MilvusIndexer(clean_mongo, mv)
-    n = indexer.index_video("v001", model="siglip2", emb_dir=str(emb_dir))
+    n = indexer.index_video("v001", model="beit3", emb_dir=str(emb_dir))
     assert n == 2
-    name = mv.collection_names()["siglip2"]
+    name = mv.collection_names()["beit3"]
     mv.client.flush(name)
     rows = mv.client.query(name, filter='video_id == "v001"',
                            output_fields=["frame_id", "frame_idx"])
@@ -44,9 +44,9 @@ def test_index_video_inserts(setup):
 def test_reindex_no_duplicates(setup):
     clean_mongo, mv, emb_dir = setup
     indexer = MilvusIndexer(clean_mongo, mv)
-    indexer.index_video("v001", model="siglip2", emb_dir=str(emb_dir))
-    indexer.index_video("v001", model="siglip2", emb_dir=str(emb_dir))  # lần 2
-    name = mv.collection_names()["siglip2"]
+    indexer.index_video("v001", model="beit3", emb_dir=str(emb_dir))
+    indexer.index_video("v001", model="beit3", emb_dir=str(emb_dir))  # lần 2
+    name = mv.collection_names()["beit3"]
     mv.client.flush(name)
     rows = mv.client.query(name, filter='video_id == "v001"', output_fields=["frame_id"])
     assert len(rows) == 2  # delete-then-insert, không nhân đôi

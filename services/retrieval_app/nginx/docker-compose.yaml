@@ -1,0 +1,23 @@
+# Tên project phải KHÁC "retrieval"/"retrieval-ui" — trùng thì `down --remove-orphans`
+# của project kia xoá luôn container này.
+name: retrieval-nginx
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: rs-nginx
+    restart: unless-stopped
+    ports: ["8445:8445", "8448:8448"]
+    # Cache ảnh /frame/image nằm trong RAM: đĩa / gần đầy, NFS chậm.
+    tmpfs: ["/var/cache/nginx/img:size=3g,uid=101,gid=101"]
+    environment:
+      BACKEND_HOST: ${BACKEND_HOST:?IP máy chạy backend, run.sh tự đặt}
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
+      NGINX_ENVSUBST_FILTER: BACKEND_HOST
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - ./tls:/etc/nginx/tls:ro
+      - ../ui:/uiroot:ro
+      # /frame/video đọc thẳng bằng sendfile, cùng thứ tự với video.playback_path().
+      - ${DATA_ROOT:-../../..}/output/video_faststart/batch1:/videoroot/b1:ro
+      - ${DATA_ROOT:-../../..}/output/video_faststart/batch2:/videoroot/b2:ro

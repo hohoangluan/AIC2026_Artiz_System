@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PIDFILE=.gpu_watch.pid
-URL=${GPU_WATCH_URL:-http://localhost:8445/warmup}
+URL=${GPU_WATCH_URL:-http://localhost:8449/warmup}
 INTERVAL=${GPU_WATCH_INTERVAL:-20}
 IDLE_INTERVAL=${GPU_WATCH_IDLE_INTERVAL:-300}
 
@@ -48,4 +48,4 @@ setsid nohup bash -c "
   done
 " > gpu_watch.log 2>&1 < /dev/null &
 echo $! > "$PIDFILE"
-echo "==> gpu_watch chạy ngầm (pid $!), log ở gpu_watch.log"
+echo "==> gpu_watch chạy ngầm (pid $!), log ở services/retrieval_app/gpu_watch.log"

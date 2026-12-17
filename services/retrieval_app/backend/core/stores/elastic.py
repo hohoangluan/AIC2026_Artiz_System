@@ -8,13 +8,53 @@
 chất (BM25 không chặn trên, cosine trong [-1,1]). RRF giải chuyện đó bằng cách
 chỉ dùng thứ hạng, nên ES góp được vào xếp hạng mà không cần chỉnh trọng số
 theo từng truy vấn.
+
+⚠️ **Tokenizer đổi từ `vi_tokenizer` sang `standard` cho cả `vi_analyzer` và
+`vi_analyzer_strict` (2026-09-15), index `frame_text` đã reindex xong (195.823
+doc, 0 lỗi).** Lý do: `vi_tokenizer` ghép cụm nhiều âm tiết KHÔNG liền kề trong
+câu thành MỘT token khi phân tích câu truy vấn (vd query "cá bột" → 1 token
+`"cá bột"`), trong khi transcript thật có "cá" và "bột" nằm cách xa nhau nên
+được tách thành 2 token riêng — hai bên không khớp nhau → **0 kết quả tuyệt
+đối** dù cả hai từ đều có trong dữ liệu (đo trên ES sống: `search_asr("cá",…)`
+20 hit, `search_asr("bột",…)` 20 hit, `search_asr("cá bột",…)` 0 hit, kể cả
+`match` trần không ràng buộc gì). `standard` tách đúng từng từ một
+(`"cá bột"` → `["cá","bột"]`), sửa triệt để ca này.
+
+Mọi đoạn docstring bên dưới nói về hành vi GHÉP CỤM của `vi_tokenizer` (ví dụ
+"châu đốc" → token `"chau doc"`, "thực hiện" → `"thuc hien"`) là **lịch sử của
+tokenizer CŨ, không còn đúng với index sống hiện tại** — giữ lại nguyên văn vì
+đó là log quyết định thật (không xoá), nhưng đừng suy luận hành vi hiện tại từ
+chúng. Hệ quả cần biết: lý luận fuzziness=1 dựa trên "một token ghép mất đúng
+1 ký tự có dấu = edit-distance 1" (xem docstring `search_asr`/`search_ocr`)
+không còn áp dụng nguyên vẹn vì token giờ ngắn hơn (từng từ) — **chưa benchmark
+lại R@k sau đổi tokenizer**, theo văn hoá của file này nên đo trước khi tin có
+lợi/hại thật.
+
+⚠️ **`fuzziness` đổi lại từ `1` (cố định) sang `AUTO`, 2026-09-15, NGAY SAU khi
+đổi tokenizer ở trên — theo yêu cầu người dùng, hệ quả trực tiếp của đổi
+tokenizer.** Lý do `fuzziness=1` từng được chọn (2026-08-21, xem cảnh báo dưới
+từng hàm) là để tránh `AUTO` cho edit-distance-2 trên token ĐÃ GHÉP 2+ âm tiết
+bởi `vi_tokenizer` (vd `"chau doc"`, 8 ký tự) — token dài kiểu đó tha 2 ký tự
+dễ khớp nhầm sang nghĩa khác. Từ khi tokenizer đổi sang `standard` (tách từng
+từ, token giờ ngắn — phần lớn từ tiếng Việt 2-6 ký tự sau bỏ dấu), tiền đề đó
+không còn: `AUTO` map độ dài token → độ tha lỗi (0 ký tự cho token ≤2, 1 ký tự
+cho 3-5, 2 ký tự cho ≥6) đúng theo TỪNG TỪ riêng thay vì một cụm ghép dài giả
+tạo. **Chưa benchmark lại R@k cho thay đổi này** — cùng tình trạng "chưa đo"
+như đổi tokenizer ở trên, nên đo cả hai cùng lúc nếu cần con số thật.
 """
+import re
+import hashlib
+import json
+import threading
 import unicodedata
 from typing import List, Optional, Sequence, Set
 
 from elasticsearch import Elasticsearch
 
 from config import settings
+from core.asr_ranking import BM25PConfig
+from core.errors import RetrievalUnavailable
+from core.stores.asr_corpus import AsrCorpus
 from core.schemas import Filters
 
 
@@ -36,6 +76,9 @@ class ElasticStore:
     def __init__(self, uri: str = None, index: str = None):
         self.index = index or settings.ELASTIC_INDEX
         self.client = Elasticsearch(uri or settings.ELASTIC_URI, request_timeout=30)
+        self._corpus_lock = threading.Lock()
+        self._corpus_reader = None
+        self._corpus_stamp = None
 
     def _ranked(
         self, query: dict, top_k: int, video_ids: Optional[Sequence[str]] = None
@@ -46,18 +89,27 @@ class ElasticStore:
         qua Milvus nên không hưởng được phạm vi video đã đẩy xuống ở nhánh vector,
         bỏ qua thì chọn video rồi thêm OCR lại lòi ra frame ngoài phạm vi.
         """
+        return ["%s:%d" % (h["fields"]["video_id"][0], h["fields"]["frame_idx"][0])
+                for h in self._ranked_hits(query, top_k, video_ids)]
+
+    def _ranked_hits(self, query, top_k, video_ids=None):
         if video_ids:
             query = {"bool": {"must": [query, {"terms": {"video_id": list(video_ids)}}]}}
         res = self.client.search(
             index=self.index,
             query=query,
             size=min(top_k, settings.ES_MAX_RESULT_WINDOW),
-            source=["video_id", "frame_idx"],
+            # Đọc _source buộc ES giải nén cả caption/OCR/transcript của từng hit: nhánh caption
+            # 2000 hit mất 150ms, chỉ đọc doc values còn 53ms, cùng thứ tự (đo 2026-12-17).
+            source=False,
+            stored_fields="_none_",
+            docvalue_fields=["video_id", "frame_idx"],
         )
-        return [
-            "%s:%d" % (h["_source"]["video_id"], h["_source"]["frame_idx"])
-            for h in res["hits"]["hits"]
-        ]
+        return res["hits"]["hits"]
+
+    def _ranked_scored(self, query, top_k, video_ids=None):
+        return [("%s:%d" % (h["fields"]["video_id"][0], h["fields"]["frame_idx"][0]), h["_score"])
+                for h in self._ranked_hits(query, top_k, video_ids)]
 
     def search_ocr(
         self, text: str, top_k: int, video_ids: Optional[Sequence[str]] = None
@@ -254,8 +306,24 @@ class ElasticStore:
         so khớp với field này. **CHỈ áp cho `search_ocr`** — `search_asr`
         KHÔNG đụng tới vì `transcript` (Whisper) có dấu chuẩn, bỏ dấu ở đó
         sẽ làm hỏng khớp đúng.
+
+        ⚠️ **Thêm 2 `should` trên `ocr_text.exact` (giữ dấu), 2026-09-23, theo
+        yêu cầu người dùng "không dấu vẫn khớp nhưng đúng cả dấu thì cao điểm
+        hơn"** — OCR chuyển sang Gemma 4 (`offline/05_gemma_ocr_caption`), đọc đúng dấu.
+        `ocr_text.exact` là sub-field `vi_analyzer_strict` (không asciifolding);
+        mọi clause cũ ở trên KHÔNG đổi nên recall và thứ bậc cũ giữ nguyên, hai
+        clause mới chỉ CỘNG thêm: cụm liền mạch đúng dấu 250, đủ từ đúng dấu
+        100. Cộng cả hai (350) vẫn nhỏ hơn khoảng cách phrase-vs-không-phrase
+        (500) nên dấu chỉ phá hoà TRONG cùng tầng, không lật tầng. CHỈ thêm khi
+        câu gõ CÓ dấu: câu không dấu mà vẫn thêm thì frame OCR không dấu (Paddle
+        cũ, hay chữ Gemma đọc thiếu dấu) được thưởng hơn frame đúng dấu.
         """
-        text = _strip_diacritics(text)
+        raw, text = text, _strip_diacritics(text)
+        exact = [
+            {"constant_score": {"filter": {"match_phrase": {"ocr_text.exact": raw}}, "boost": 250}},
+            {"constant_score": {"filter": {"match": {"ocr_text.exact": {"query": raw, "operator": "and"}}},
+                                "boost": 100}},
+        ] if raw != text else []
         return self._ranked(
             {
                 "bool": {
@@ -265,7 +333,10 @@ class ElasticStore:
                     # xem "LẦN BA" ở trên.
                     "must": [
                         {"multi_match": {"query": text, "fields": ["ocr_text", "ocr_api"],
-                                         "minimum_should_match": "2<75%", "fuzziness": 1}}
+                                         "minimum_should_match": "2<75%", "fuzziness": "AUTO",
+                                         # ES heap 512MB giới hạn số clause: câu OCR >=7 từ mở fuzzy 50 biến thể/từ
+                                         # × 2 field vượt trần -> 400 "too many clauses" (38% câu đo 2026-09-25).
+                                         "max_expansions": 10}}
                     ],
                     "should": [
                         # điều kiện AND cũ, dời xuống should: vẫn kéo frame khớp ĐỦ
@@ -280,7 +351,7 @@ class ElasticStore:
                         # sang constant_score" ở docstring search_asr.
                         {"constant_score": {"filter": {
                             "multi_match": {"query": text, "fields": ["ocr_text", "ocr_api"],
-                                             "operator": "and", "fuzziness": 1}}, "boost": 200}},
+                                             "operator": "and", "fuzziness": "AUTO", "max_expansions": 10}}, "boost": 200}},
                         {"constant_score": {"filter": {
                             "multi_match": {"query": text, "fields": ["ocr_text", "ocr_api"],
                                              "minimum_should_match": "2<75%"}}, "boost": 50}},
@@ -300,6 +371,7 @@ class ElasticStore:
                         {"constant_score": {"filter": {
                             "multi_match": {"query": text, "fields": ["ocr_text", "ocr_api"],
                                              "type": "phrase"}}, "boost": 500}},
+                        *exact,
                     ],
                 }
             },
@@ -307,257 +379,263 @@ class ElasticStore:
             video_ids,
         )
 
-    def search_asr(
+    def _search_asr_current(
+        self, text: str, top_k: int, video_ids: Optional[Sequence[str]] = None, scored: bool = False
+    ) -> List[str]:
+        """Xếp hạng lời thoại theo thứ bậc, KHÔNG có `must` (2026-09-20).
+
+        Chỉ một `bool.should` nên ES tự đòi ≥1 clause khớp (= khớp ≥1 token).
+        Mọi clause là `constant_score` (nhị phân) nên tần suất/độ dài transcript
+        không có đường nào vào điểm. Thứ bậc, cao xuống thấp:
+
+            10000        toàn câu liền mạch (`match_phrase`)
+             8000        toàn câu, chấp nhận chen tối đa 3 từ (`slop=3`)
+             1000/token  mỗi token KHÁC NHAU khớp (lặp lại không tính thêm)
+             800 chia đều cho các cặp token giữ đúng thứ tự trước-sau (`span_near
+                         in_order slop=20`, không cần liền kề)
+             100 chia đều cho các cặp liền kề trong query
+             ≤5,5        lặp lại, chỉ phá hoà khi số token và thứ tự bằng nhau: cả câu
+                         lặp 2 lần (2,5) hoặc 3 lần (+0,5) › đoạn 2 token liền kề lặp
+                         (1 chia đều) › một token lặp liền kề (1,5 chia đều); đoạn ≥2 token
+                         lặp KHÔNG liền kề (cách tối đa 200 từ): cả câu 1, mỗi cặp liền kề
+                         0,5 chia đều (`span_near` hai lần, lặp 1 token không liền kề không tính)
+
+        Tối đa 10 token khác nhau đầu tiên; điểm thứ tự luôn ≤900 < 1000 với mọi
+        độ dài, nên thứ tự không bao giờ vượt một token khớp thêm, và điểm lặp
+        (≤7) luôn nhỏ hơn bước thứ tự nhỏ nhất (≥11 khi n≤10).
+
+        Đo 39 câu cắt từ transcript thật (top_k=5000) so với bản `must
+        msm "2<75%"` cũ: 3 từ liền R@20 16→24; 6 từ khuyết 1 từ giữa R@20 16→24,
+        R@100 25→39; 5 từ cách quãng R@20 13→20, R@100 28→36; R@5000 giữ 39/39
+        (bỏ `must` không mất recall), độ trễ trung vị +~10%. Đã đo lại với code
+        thật (trọng số chuẩn hoá theo số cặp): kết quả giống hệt bản 40/20.
+        ⚠️ transcript copy cho mọi keyframe cùng shot nên nhiều frame hoà điểm.
+
+        ⚠️ **Bỏ HẲN fuzzy (2026-09-23, theo yêu cầu người dùng "xét đúng chi
+        tiết tới từng dấu"), sau khi bắt được ca thật bằng `_explain` trên ES
+        sống.** Query "tổng lượng khí cháy rừng": frame ĐÚNG (nói về cháy rừng
+        Canada, lặp "lượng khí"/"cháy rừng" nhiều lần) chỉ được **4530,25đ**,
+        thua frame SAI (nói về băng tan, không hề nhắc cháy rừng) được
+        **5240đ**. Đào `_explain` lộ ra: `fuzziness=1` trên token dài >3 ký tự
+        coi các từ tiếng Việt CÁCH NHAU ĐÚNG 1 DẤU là biến thể chính tả của
+        nhau, dù chúng là những từ có thật, khác nghĩa hoàn toàn — "tổng"
+        (tổng cộng) ≈ "từng" (đã từng), "lượng" (số lượng) ≈ "tượng" (hiện
+        tượng), "cháy" (cháy rừng) ≈ "chảy" (tan chảy). Tệ hơn: chữ "từng"
+        trong "chưa từng có" cách CẢ "tổng" LẪN "rừng" đúng 1 ký tự
+        (`ổ`↔`ừ` và `t`↔`r`), nên một từ trùng hợp ngẫu nhiên tự thoả mãn
+        LIỀN HAI clause token cùng lúc. Vì mỗi clause là `constant_score` nhị
+        phân (1000đ cố định, không phân biệt khớp thật hay khớp nhờ trùng
+        hợp), 4/5 token "khớp" của frame sai đều là fuzzy dương tính giả,
+        nhưng vẫn đủ 5000đ để đè bẹp lợi thế 530đ mà frame đúng có được từ
+        order-pair/phrase liền kề (tín hiệu chính xác hơn nhưng boost thấp
+        hơn nhiều: 80/25 so với 1000). Bỏ fuzzy nghĩa là ASR giờ đòi khớp
+        ĐÚNG TỪNG KÝ TỰ kể cả dấu — không còn tha được lỗi phiên âm 1 ký tự
+        của Whisper (lý do `fuzziness=1` từng được giữ ở bản TRƯỚC 2026-09-20,
+        xem lịch sử phía trên), đổi lấy việc không còn nhầm từ khác nghĩa.
+        **Chưa benchmark lại 39 câu sau khi bỏ fuzzy** — theo văn hoá của
+        file, đo trước khi tin có lợi ròng; khả năng cao R@k giảm nhẹ cho câu
+        Whisper phiên âm sai chính tả, đổi lại loại được lớp lỗi "khớp nhầm
+        sang từ khác nghĩa" nghiêm trọng hơn (đẩy frame sai lên TRÊN frame
+        đúng, không chỉ tụt hạng).
+        """
+        toks = list(dict.fromkeys(re.findall(r"\w+", text.lower())))[:10]
+        n = len(toks)
+
+        def cs(f, boost):
+            return {"constant_score": {"filter": f, "boost": boost}}
+
+        def span(t):
+            return {"span_term": {"transcript": t}}
+
+        should = [
+            cs({"match_phrase": {"transcript": text}}, 10000),
+            cs({"match_phrase": {"transcript": {"query": text, "slop": 3}}}, 8000),
+        ]
+        should += [cs({"match": {"transcript": t}}, 1000) for t in toks]
+        if n > 1:
+            pair_w = 800 / (n * (n - 1) / 2)
+            should += [
+                cs({"span_near": {"clauses": [span(a), span(b)], "slop": 20, "in_order": True}}, pair_w)
+                for i, a in enumerate(toks)
+                for b in toks[i + 1 :]
+            ]
+            should += [
+                cs({"match_phrase": {"transcript": "%s %s" % (a, b)}}, 100 / (n - 1))
+                for a, b in zip(toks, toks[1:])
+            ]
+        def phrase(q, boost):
+            return cs({"match_phrase": {"transcript": q}}, boost)
+
+        should.append(phrase(text + " " + text, 2.5))
+        should.append(phrase(" ".join([text] * 3), 0.5))
+        should += [phrase("%s %s" % (t, t), 1.5 / n) for t in toks]
+        should += [phrase("%s %s %s %s" % (a, b, a, b), 1 / (n - 1)) for a, b in zip(toks, toks[1:])]
+
+        def run(ts):
+            return {"span_near": {"clauses": [{"span_term": {"transcript": t}} for t in ts], "slop": 0, "in_order": True}}
+
+        def twice(ts, boost):
+            return cs({"span_near": {"clauses": [run(ts), run(ts)], "slop": 200, "in_order": True}}, boost)
+
+        if n > 1:
+            should.append(twice(toks, 1.0))
+            should += [twice([a, b], 0.5 / (n - 1)) for a, b in zip(toks, toks[1:])]
+        ranked = self._ranked_scored if scored else self._ranked
+        return ranked({"bool": {"should": should}}, top_k, video_ids)
+
+    @staticmethod
+    def bm25p_config() -> BM25PConfig:
+        return BM25PConfig(k1=settings.BM25P_K1, k3=settings.BM25P_K3,
+                          b1=settings.BM25P_B1, b2=settings.BM25P_B2,
+                          alpha1=settings.BM25P_ALPHA1, alpha2=settings.BM25P_ALPHA2,
+                          window=settings.BM25P_WINDOW)
+
+    @staticmethod
+    def _bm25_query(text):
+        """Basic BM25: exact analyzed terms, no fuzzy expansion."""
+        return {"match": {"transcript": {
+            "query": text, "operator": "or",
+        }}}
+
+    def _search_asr_coherent(self, text, top_k, video_ids=None):
+        """Production Current: exact coverage, then one ordered chain (gap<=40)."""
+        tokens = [t["token"] for t in self.client.indices.analyze(
+            index=self.index, field="transcript", text=text)["tokens"]]
+        # The previous Current considered at most ten distinct query terms.
+        # Keep that cost/coverage bound while retaining repeated terms inside
+        # the analyzed prefix for exact-phrase scoring.
+        prefix, distinct = [], set()
+        for token in tokens:
+            if token not in distinct and len(distinct) >= 10:
+                break
+            prefix.append(token)
+            distinct.add(token)
+        return self._asr_corpus().search_csar(prefix, top_k, video_ids)
+
+    def search_asr(self, text, top_k, video_ids=None, mode="current") -> List[str]:
+        """ASR selector; Current uses coverage and one coherent ordered chain."""
+        if mode not in ("current", "bm25", "bm25p"):
+            raise ValueError("Unknown ASR mode: %s" % mode)
+        if not text.strip():
+            return []
+        if mode == "current":
+            return [key for key, _ in self._search_asr_coherent(text, top_k, video_ids)]
+        if mode == "bm25":
+            return self._ranked(self._bm25_query(text), top_k, video_ids)
+        return [key for key, _ in self.search_asr_scored(text, top_k, video_ids, mode)]
+
+    def search_asr_scored(self, text, top_k, video_ids=None, mode="current", config=None):
+        """Raw per-mode scores for benchmarks; RRF still consumes only keys."""
+        if mode not in ("current", "bm25", "bm25p"):
+            raise ValueError("Unknown ASR mode: %s" % mode)
+        if not text.strip():
+            return []
+        if mode == "current":
+            return self._search_asr_coherent(text, top_k, video_ids)
+        if mode == "bm25":
+            return self._ranked_scored(self._bm25_query(text), top_k, video_ids)
+        corpus = self._asr_corpus()
+        tokens = [t["token"] for t in self.client.indices.analyze(index=self.index, field="transcript", text=text)["tokens"]]
+        return corpus.search(tokens, top_k, video_ids, config or self.bm25p_config())
+
+    def asr_index_manifest(self):
+        """Fingerprint vocabulary/config plus document count, never credentials.
+
+        Re-ingesting transcripts without changing the count is not detected:
+        run prepare_asr_corpus.py by hand after that.
+        """
+        info = self.client.indices.get(index=self.index)
+        stats = self.client.indices.stats(index=self.index, metric="docs")
+        indexes = {}
+        count = 0
+        for name, value in info.items():
+            index = value["settings"]["index"]
+            primary = stats["indices"][name]["primaries"]
+            indexes[name] = {
+                "uuid": index["uuid"], "shards": index["number_of_shards"],
+                "analysis": index.get("analysis", {}), "similarity": index.get("similarity", {}),
+                "mapping": value["mappings"], "documents": primary["docs"]["count"],
+            }
+            count += primary["docs"]["count"]
+        fingerprint = hashlib.sha256(json.dumps(indexes, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        return {"index": self.index, "indexes": indexes, "document_count": count,
+                "index_fingerprint": fingerprint, "model": "He2011-BM25P-unigram-unordered-bigram-NC"}
+
+    def _asr_corpus(self):
+        path = settings.ASR_CORPUS_PATH
+        if not path.is_file():
+            raise RetrievalUnavailable("BM25P needs a corpus: run backend/prepare_asr_corpus.py")
+        fingerprint = self.asr_index_manifest()["index_fingerprint"]
+        stat = path.stat()
+        stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        with self._corpus_lock:
+            if self._corpus_reader is None or stamp != self._corpus_stamp:
+                self._corpus_reader = AsrCorpus(path, fingerprint)
+                self._corpus_stamp = stamp
+            self._corpus_reader.validate(fingerprint)
+            return self._corpus_reader
+
+    def prepare_asr_corpus(self, path=None):
+        """Read a PIT snapshot; analyze each distinct transcript once via termvectors.
+
+        Reject any ingestion/config change during collection instead of mixing
+        statistics from two corpus versions. No modifications to ES index.
+        """
+        manifest = self.asr_index_manifest()
+        groups = {}
+        pit = self.client.open_point_in_time(index=self.index, keep_alive="5m")["id"]
+        try:
+            after = None
+            while True:
+                kwargs = {"pit": {"id": pit, "keep_alive": "5m"}, "size": 1000,
+                          "sort": ["_shard_doc"], "source": ["video_id", "frame_idx", "transcript"]}
+                if after is not None:
+                    kwargs["search_after"] = after
+                response = self.client.search(**kwargs)
+                pit = response.get("pit_id", pit)
+                hits = response["hits"]["hits"]
+                if not hits:
+                    break
+                for hit in hits:
+                    source = hit["_source"]
+                    text = source.get("transcript") or ""
+                    hashed = hashlib.sha256(json.dumps(text, ensure_ascii=False).encode()).digest()
+                    if hashed not in groups:
+                        groups[hashed] = {"id": hit["_id"], "frames": []}
+                    groups[hashed]["frames"].append((source["video_id"], int(source["frame_idx"])))
+                after = hits[-1]["sort"]
+        finally:
+            self.client.close_point_in_time(id=pit)
+
+        def records():
+            values = list(groups.values())
+            for start in range(0, len(values), 128):
+                batch = values[start:start + 128]
+                response = self.client.mtermvectors(index=self.index,
+                    docs=[{"_id": group["id"]} for group in batch],
+                    fields=["transcript"], positions=True, offsets=False,
+                    payloads=False, term_statistics=False, field_statistics=False)
+                vectors = response["docs"]
+                if len(vectors) != len(batch):
+                    raise RetrievalUnavailable("Incomplete ASR termvectors snapshot")
+                for group, item in zip(batch, vectors):
+                    if "error" in item or not item.get("found", False):
+                        raise RetrievalUnavailable("ASR source changed during snapshot")
+                    terms = item.get("term_vectors", {}).get("transcript", {}).get("terms", {})
+                    tokens = [(term, t["position"]) for term, value in terms.items() for t in value["tokens"]]
+                    for vid, idx in group["frames"]:
+                        yield vid, idx, tokens
+            if self.asr_index_manifest()["index_fingerprint"] != manifest["index_fingerprint"]:
+                raise RetrievalUnavailable("ASR index changed during snapshot; rebuild when ingestion finishes")
+
+        return AsrCorpus.build(path or settings.ASR_CORPUS_PATH, records(), manifest)
+
+    def search_caption(
         self, text: str, top_k: int, video_ids: Optional[Sequence[str]] = None
     ) -> List[str]:
-        """BM25 trên lời thoại. `minimum_should_match=75%` + `fuzziness=AUTO`.
+        """BM25 OR trên caption Gemma — đúng cách caption_eval.py đã đo (câu gõ dài, OR để từ nào khớp cũng góp điểm)."""
+        return self._ranked({"match": {"caption": text}}, top_k, video_ids)
 
-        ⚠️ **Field `transcript` đổi analyzer sang `vi_analyzer_strict` (bỏ
-        `asciifolding`), 2026-08-26 — index lại toàn bộ `frame_text` sống
-        (163.211 doc, không mất doc nào). Lý do: ASR không có vấn đề mất dấu
-        ở nguồn như OCR, nên không cần fold; người dùng muốn gõ có dấu thì
-        khớp có dấu.** KHÔNG cần sửa hàm này để điều đó có tác dụng — ES tự
-        áp analyzer mới cho field `transcript` ở cả index-time lẫn
-        search-time, hàm dưới đây không đổi một dòng nào.
-
-        Hệ quả cần biết (đo trên ES sống ngay sau khi đổi, KHÔNG phải suy
-        luận): mọi `should`/`must` ở đây vẫn dùng `fuzziness` (1 hoặc AUTO),
-        và một ký tự có dấu tiếng Việt là MỘT codepoint (NFC) nên **mất đúng
-        MỘT dấu trong một token là edit-distance đúng 1** — vẫn lọt fuzzy dù
-        gõ không dấu. Kiểm bằng `search_asr()` thật:
-        - `"việt nam"` (token gộp thành một, xem `vi_tokenizer`) so với
-          `"viet nam"` (không dấu) → **kết quả giống hệt nhau** (top 20 y
-          hệt) vì chỉ một ký tự đổi (`ệ`→`e`), "nam" vốn không dấu.
-        - `"châu đốc"` so với `"chau doc"` → **"chau doc" ra 0 kết quả**,
-          "châu đốc" ra đủ — vì token gộp `"châu đốc"` cần đổi 3 ký tự
-          (`â`/`đ`/`ố`) mới về `"chau doc"`, vượt `fuzziness=1`.
-
-        Tức là: **KHÔNG phải mọi câu gõ không dấu đều bị chặn** — chỉ câu mà
-        token (sau khi `vi_tokenizer` gộp cụm từ) cần ĐỔI TỪ 2 KÝ TỰ CÓ DẤU
-        trở lên mới thật sự bị lọc. Câu chỉ có 1 âm tiết mang dấu trong một
-        token vẫn lọt qua fuzzy y như trước khi đổi analyzer. Đây là hệ quả
-        tự nhiên của `fuzziness` vốn dựng ra để tha lỗi chính tả ASR/OCR
-        (xem cảnh báo `fuzziness` ở dưới) — **chưa/không sửa**, vì siết thêm
-        (vd bỏ fuzzy khỏi `must`) sẽ tái hiện đúng bug "operator=and suông 0
-        hit" đã ghi ở `search_ocr`. Muốn ép NGHIÊM NGẶT tuyệt đối (không tha
-        một ký tự nào) thì phải bỏ `fuzziness` ở mọi clause của hàm này —
-        chưa làm vì chưa có yêu cầu đó và cái giá là mất khả năng tha lỗi
-        chính tả Whisper thật.
-
-        Đây là thay đổi ăn điểm nhất trong cả hai nhánh text. Cùng phép đo ở
-        `search_ocr`: OR+fuzzy cho top5 **45%** và 17/40 ca frame đúng không lọt
-        nổi top 200; đòi khớp 75% số từ cho top5 **75%** và chỉ còn **5/40** ca
-        mất hút. Không dùng `operator=and` như OCR vì lời thoại dài hơn nhiều,
-        ép khớp đủ 100% số từ thì gần như không câu nào qua.
-
-        ⚠️ Thêm lại `fuzziness=AUTO` cùng lúc với `search_ocr` (2026-08-11, xem
-        docstring ở đó) — Whisper/ASR cũng sai chính tả cá biệt, và
-        `minimum_should_match=75%` vẫn đòi đủ tỉ lệ từ nên không tái hiện được
-        kiểu vỡ trận của OR+fuzzy thuần.
-
-        Thêm 2026-08-15: `should` không fuzzy (boost=3) như `search_ocr`. Đây là
-        nhánh nó ăn tiền THẬT — đo trên ES sống, lấy 3 cụm từ chính transcript của
-        `K01_V001:28` rồi tìm lại, hạng của frame mốc:
-
-            câu 8 từ  "đài truyền hình thành phố hồ chí minh"  162 → **92**
-            câu 6 từ  "chương trình sáu mươi giờ chiều"      >200 → **8**
-            câu 4 từ  "kính chào quý vị"                      185 → **157**
-
-        Cả ba đều tốt lên, ca giữa tốt lên rõ rệt. Recall không đổi một hit nào
-        (5.595 / 45.339 / 9.940 trước sau như một) — đúng như kỳ vọng của một
-        clause `should` thuần cộng điểm.
-
-        ⚠️ Giới hạn của phép đo: chỉ 3 câu, cùng MỘT video, và `transcript` được
-        copy cho mọi keyframe cùng shot (§3.3) nên nhiều frame có transcript y hệt
-        nhau — một phần chênh lệch hạng là do phá thế hoà, không phải phân biệt
-        nội dung. Coi là dấu hiệu tốt, chưa phải bằng chứng chắc.
-
-        ⚠️ **ĐÃ THỬ VÀ BỎ 2026-08-15: chuyển `minimum_should_match` xuống `should`
-        và để `must` là OR** (cùng lần thử với `search_ocr`, xem docstring ở đó).
-        Trên chính 3 câu trên nó thua bản hiện tại ở cả ba: 92 → 118, 8 → 12,
-        157 → 168, đổi lại recall phình từ 5.595 lên 132.308 hit.
-
-        Thêm `match_phrase` 2026-08-15. Bộ đo 40 frame ngẫu nhiên (cắt một cụm 6
-        từ LIÊN TIẾP từ chính transcript của frame đó rồi tìm lại):
-
-            hiện tại (không phrase)   R@1=4  R@5=14  R@20=19  R@100=27
-            + match_phrase boost 12   R@1=5  R@5=17  R@20=26  R@100=30
-
-        17/40 ca tốt lên, đúng 1 ca xấu đi. R@20 là mức nhảy đáng kể nhất.
-
-        ⚠️ **Chỉ áp cho ASR, KHÔNG áp cho `search_ocr`** — cùng bộ đo trên nhánh
-        OCR cho R@1 7→6, R@5 11→13, R@20 17→17, tức nhiễu chứ không phải cải
-        thiện. Lý do nằm ở bản chất dữ liệu: chữ OCR phần lớn là banner/logo và
-        thứ tự từ do layout quyết định nên KHÔNG ổn định giữa các frame của cùng
-        một banner, trong khi lời thoại có trật tự từ thật.
-
-        ⚠️ **ĐÃ THỬ VÀ BỎ: `must` OR + dời `minimum_should_match` xuống `should`
-        với boost lớn** (ý tưởng "mở recall mà vẫn giữ thứ tự tốt bằng cách tăng
-        boost"). Tăng boost làm KÉM ĐI đơn điệu, vì mọi clause `should` đều CỘNG
-        vào nhau — boost lớn ở một clause dìm chết các clause khác, mà `match_phrase`
-        (boost 12) mới là thứ đang ăn điểm:
-
-            must=msm75 + phrase (đang dùng)   R@1=5 R@5=17 R@20=26 R@100=30
-            must=OR, msm boost 20  + phrase   R@1=5 R@5=15 R@20=22 R@100=27
-            must=OR, msm boost 100 + phrase   R@1=3 R@5=5  R@20=10 R@100=16
-            must=OR, msm boost 1000+ phrase   R@1=2 R@5=4  R@20=5  R@100=10
-
-        `must` là RÀNG BUỘC CỨNG (loại doc bất kể điểm), `should` chỉ là tín hiệu
-        MỀM cạnh tranh với các tín hiệu khác — không hoán đổi cho nhau được bằng
-        cách chỉnh boost.
-
-        ⚠️ Không mâu thuẫn với `search_ocr` đổi `must` sang OR (cùng ngày, xem
-        docstring ở đó): khác bài toán. `must=msm75%` ở ĐÂY đã trả **trung vị
-        5000/5000 candidate ở `size=5000`, tối thiểu 2784** — chưa bao giờ cạn.
-        `must=operator=and` ở OCR trả trung vị 473, 5/40 query DƯỚI 20 — đó mới
-        là vấn đề "must loại oan candidate" mà đổi sang OR giải quyết. ASR không
-        có vấn đề đó nên không có lý do đánh đổi độ chính xác lấy recall.
-
-        ⚠️ **`fuzziness` phát hiện lỗi 2026-08-21 — CÙNG BUG với `search_ocr`
-        (xem docstring ở đó), ASR KHÔNG MIỄN NHIỄM** dù lúc đầu tưởng vậy. Kiểm
-        bằng `_analyze` trên field `transcript`: cùng `vi_tokenizer`, cùng gộp
-        `"châu đốc"` → token `"chau doc"`. Đo trên ES sống, query "lên châu đốc"
-        qua đúng `must` của hàm này (`minimum_should_match=75%`, fuzziness
-        AUTO lúc đó): hạng 1/15 là transcript về "gấu trúc... vườn thú béc
-        lin" — **không liên quan Châu Đốc** — điểm 15.13, cao hơn mọi kết quả
-        thật sự nói tới Châu Đốc trong top 15.
-
-        ⚠️ **Quyết định cuối 2026-08-21: `must` giữ `fuzziness=1`, mọi `should`
-        KHÔNG fuzzy** — đổi ý hai lần trong cùng ngày (thử bỏ hẳn fuzzy ở
-        `must`, rồi nhận ra nên tách vai trò rõ hơn). `must` là RÀO CẢN CỨNG
-        nên vẫn cần dung sai 1 ký tự cho lỗi chính tả Whisper (đúng lý do fuzzy
-        được thêm vào từ đầu — xem đầu docstring). Các `should` chỉ CỘNG điểm
-        xếp hạng chứ không loại candidate, nên để KHÔNG fuzzy — frame chỉ lọt
-        qua `must` nhờ fuzzy (dung sai 1 ký tự thật) vẫn được tính, nhưng
-        không ăn thêm được các `should` này trừ khi khớp CHÍNH XÁC; đây chính
-        là cách `search_ocr` đã dùng cho `should boost=3` của nó, giờ áp dụng
-        nhất quán cho cả 2 `should` còn lại ở ASR (`boost=5` khớp đủ 100% từ,
-        `boost=3` khớp phần lớn từ). Không còn nguy cơ fuzzy nhận nhầm từ khác
-        qua token đã gộp (bug 2026-08-21 ở trên) vì fuzzy chỉ còn tồn tại đúng
-        một chỗ, và edit-distance-1 (không phải 2 như `AUTO`) đã đủ hẹp để
-        không khớp nhầm compound token 8 ký tự sang nghĩa khác — xem bằng
-        chứng ở docstring `search_ocr`.
-
-        Cùng lúc thêm `should` mới **operator=and, KHÔNG fuzzy, boost=5**
-        (2026-08-21) — khớp đủ 100% từ theo đúng thứ tự bất kỳ, đứng giữa
-        `match_phrase` (boost 12, đòi liền mạch) và clause `minimum_should_
-        match=75%` cũ (boost 3, chỉ đòi phần lớn từ). Tạo bậc thang 3 mức:
-        liền mạch > đủ từ > phần lớn từ. **Chưa đo trên ES sống** — theo văn
-        hoá của file này, nên benchmark trước khi tin nó có ích thật.
-
-        ⚠️ **`should minimum_should_match=75%` (boost=3) đổi từ `match` thường
-        sang `constant_score` (2026-08-21)** — cùng bệnh với `operator=and`
-        boost=5 ở trên (xem cảnh báo ngay dưới), CHƯA đo riêng nhưng suy luận
-        trực tiếp từ ca đã đo: đây cũng là một `match` BM25 thường, không đòi
-        vị trí/liền mạch, nên transcript DÀI chứa đủ 75% token ở đâu đó vẫn được
-        BM25 cộng điểm theo term-frequency — một frame chỉ tình cờ khớp nhờ văn
-        bản dài/lặp từ có thể ăn điểm ngang hoặc hơn frame khớp đúng ngữ cảnh
-        nhưng transcript ngắn. Bọc `constant_score` biến nó thành tín hiệu NHỊ
-        PHÂN (`boost=3` cố định, không hơn) như đã làm với `operator=and`.
-        **Chưa benchmark 40 câu cho riêng thay đổi này** — làm theo yêu cầu
-        người dùng sau khi thảo luận đánh đổi (giữ `must` KHÔNG đổi vì nó vừa
-        lọc vừa là tín hiệu xếp hạng dự phòng duy nhất khi không frame nào khớp
-        `match_phrase`; đổi `must` sang constant_score sẽ làm mọi frame lọt lọc
-        nhưng không khớp thêm gì có điểm bằng nhau, mất khả năng phân biệt).
-        Đo lại R@k trước khi tin thay đổi này có lợi thật.
-
-        ⚠️ **`must` đổi `minimum_should_match` từ `"75%"` trần sang `"2<75%"`**
-        (2026-08-21, phát hiện khi kiểm lại fix `fuzziness=1` ở trên bằng
-        `_explain`). `"75%"` trần bị ES làm tròn XUỐNG cho câu ngắn: query 2
-        token (vd "lên châu đốc" → `len`+`chau doc`) chỉ cần **1/2 token** —
-        gần như thành OR trần, y hệt lỗi đã ghi cho `services/indexing/indexdb/read.py`
-        ("mọi mức dưới 100% đều rơi về chỉ cần 1/3 từ"). Bằng chứng: transcript
-        "gấu trúc... vườn thú béc lin" (`L22_V022_000200_kf0001`) khớp query
-        "lên châu đốc" **CHỈ nhờ 1 token** `len`→`lan`/`lin`/`nen` (fuzzy, 3 ký
-        tự sai 1) — hoàn toàn không cần `chau doc` khớp gì, dù trong text đó
-        chẳng có gì liên quan Châu Đốc. `"2<75%"` giữ nguyên hành vi cho câu
-        DÀI (>2 từ vẫn 75% như cũ, đúng lý do ban đầu không dùng `operator=and`
-        — lời thoại dài đòi đủ 100% từ thì gần như không câu nào qua), chỉ siết
-        câu NGẮN (≤2 từ) về bắt buộc khớp đủ. **Chưa đo lại R@k cho câu dài**
-        — theo lý thuyết không đổi gì (75% giữ nguyên khi >2 từ), nhưng chưa có
-        số đo xác nhận.
-
-        ⚠️ **`should operator=and` (boost=5) đổi từ `match` thường sang
-        `constant_score` (2026-08-21) — vá một HỒI QUY đo được ngay sau khi
-        thêm clause này.** Benchmark 40 câu (cắt 6 từ liên tiếp từ transcript
-        rồi tìm lại), cô lập riêng từng thay đổi trong ngày: `fuzziness→1` và
-        `minimum_should_match→"2<75%"` đều trung tính/tốt hơn (R@100 27→28),
-        nhưng CHỈ RIÊNG clause `should operator=and boost=5` (dùng `match`
-        BM25 thường) kéo R@20 xuống **16→13**, R@5 **9→8**. Nguyên nhân:
-        `operator=and` trên `match` KHÔNG đòi vị trí hay liền mạch — chỉ cần
-        đủ token có mặt Ở BẤT KỲ ĐÂU trong field. `transcript` có thể dài tới
-        hàng nghìn từ (nguyên một bài giảng), nên với query vài từ phổ biến,
-        xác suất một transcript DÀI chứa đủ token ở đâu đó là rất cao — càng
-        dài càng dễ "tình cờ" khớp đủ, ĐÃ VẬY còn khớp thật (BM25 tf/idf cho
-        điểm cao vì term-frequency cao trong văn bản dài). Ca đo được:
-        `L25_V063_000085_kf0001` (bài giảng dài ~1.500 từ, hoàn toàn không
-        liên quan) ăn **84.66** điểm so với target thật chỉ **62.5** — một
-        phần do `"tương"` (từ target, "câu chuyện tương lai") và `"tưởng"`
-        (từ trong bài giảng, "tôi tưởng rằng") bị bộ phân tích bỏ dấu về
-        CHUNG một token `"tuong"`, cộng thêm việc `operator=and` không cần
-        các token liền kề nên chỉ cần chúng RẢI RÁC đâu đó trong 1.500 từ.
-        `constant_score` (bọc `match operator=and` làm `filter`, tắt tính
-        điểm BM25 của nhánh này) biến clause này thành tín hiệu **NHỊ PHÂN
-        đúng nghĩa** ("có khớp đủ token hay không" → cộng đúng 5 điểm, không
-        hơn) — loại bỏ lợi thế tự nhiên của văn bản dài/tần suất từ cao. Đo
-        lại: R@1=1 R@5=9 R@20=**16** R@100=**28** — về lại đúng baseline ở
-        R@1/5/20, còn nhỉnh hơn ở R@100 (nhờ phần `fuzziness`/`msm` vẫn giữ).
-        **Vẫn không giải quyết được** việc `"tương"`/`"tưởng"` bị gộp chung
-        token bởi bộ phân tích — chỉ giới hạn thiệt hại xuống đúng 5 điểm cố
-        định thay vì để BM25 khuếch đại theo độ dài văn bản.
-        """
-        return self._ranked(
-            {
-                "bool": {
-                    "must": [
-                        {
-                            "match": {
-                                "transcript": {
-                                    "query": text,
-                                    "minimum_should_match": "2<75%",
-                                    "fuzziness": 1,
-                                }
-                            }
-                        }
-                    ],
-                    "should": [
-                        # đúng thứ tự từ, liền mạch. Lời thoại là ngôn ngữ tự nhiên
-                        # nên trật tự từ có thật và ổn định — đây là tín hiệu mạnh
-                        # nhất trong ba clause (đo bên dưới). KHÔNG có bản fuzzy của
-                        # clause này: `match_phrase` không nhận `fuzziness` (ES trả
-                        # 400), dựng bằng span_near+span_multi thì đo được KHÔNG hơn
-                        # gì mà tốn thêm một round-trip `_analyze` mỗi câu.
-                        {"match_phrase": {"transcript": {"query": text, "boost": 12}}},
-                        # xem search_ocr: should không fuzzy để câu khớp chính xác nổi
-                        # lên trên câu chỉ khớp nhờ fuzzy. constant_score (không phải
-                        # match thường) — xem cảnh báo bên dưới, đây KHÔNG phải tối ưu
-                        # sớm mà là vá một hồi quy đo được thật.
-                        {
-                            "constant_score": {
-                                "filter": {
-                                    "match": {
-                                        "transcript": {"query": text, "operator": "and"}
-                                    }
-                                },
-                                "boost": 5,
-                            }
-                        },
-                        {
-                            "constant_score": {
-                                "filter": {
-                                    "match": {
-                                        "transcript": {"query": text, "minimum_should_match": "75%"}
-                                    }
-                                },
-                                "boost": 3,
-                            }
-                        }
-                    ],
-                }
-            },
-            top_k,
-            video_ids,
-        )
 
     def search_objects(
         self, labels: Sequence[str], top_k: int, video_ids: Optional[Sequence[str]] = None
@@ -596,6 +674,7 @@ class ElasticStore:
                         "query": filters.ocr,
                         "fields": ["ocr_text", "ocr_api"],
                         "fuzziness": "AUTO",
+                        "max_expansions": 10,
                     }
                 }
             )

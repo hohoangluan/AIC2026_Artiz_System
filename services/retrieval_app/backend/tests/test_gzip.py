@@ -13,13 +13,13 @@ from main import _GzipTextOnly
 JPEG = b"\xff\xd8\xff" + b"x" * 4000
 
 
-async def _run(path: str) -> dict:
+async def _run(path: str, content_type: bytes) -> dict:
     async def app(scope, receive, send):
         await send(
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [(b"content-type", b"image/jpeg")],
+                "headers": [(b"content-type", content_type)],
             }
         )
         await send({"type": "http.response.body", "body": JPEG, "more_body": False})
@@ -44,12 +44,12 @@ async def _run(path: str) -> dict:
 
 def test_anh_khong_bi_gzip():
     for path in ("/frame/image", "/frame/video"):
-        assert "content-encoding" not in _headers(path), path
+        assert "content-encoding" not in _headers(path, b"image/jpeg"), path
 
 
 def test_json_van_duoc_gzip():
-    assert _headers("/search").get("content-encoding") == "gzip"
+    assert _headers("/search", b"application/json").get("content-encoding") == "gzip"
 
 
-def _headers(path: str) -> dict:
-    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(_run(path))
+def _headers(path: str, content_type: bytes) -> dict:
+    return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(_run(path, content_type))

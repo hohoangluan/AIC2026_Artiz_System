@@ -23,15 +23,12 @@ export const saveUser = (u: string) => localStorage.setItem(USER_KEY, u)
 
 /** 5 tài khoản cố định của đội — panel giỏ DRES hiện đúng 5 cột này, không
  *  dropdown. Panel sơ tuyển KHÔNG dùng (chỉ hiện giỏ của chính mình). */
-export const KNOWN_USERS = ['luanhh', 'longhd', 'locvt', 'nguyenna', 'luanlk']
+export const KNOWN_USERS = ['luanhh', 'longhd', 'locvt', 'nguyenna', 'luanlk', 'quynhtnb']
 
 /** Đổi hậu tố loại truy vấn của tên file CSV sơ tuyển, GIỮ nguyên phần đầu:
  *  `query-p1-7-kis` + qa -> `query-p1-7-qa`. Hậu tố là thứ BTC đọc để biết
  *  loại truy vấn (§1 FORMAT_NOP_BAI_SO_TUYEN.md) nên không được để lệch task,
  *  nhưng số thứ tự query người dùng tự đặt thì phải giữ. */
-export const withTaskSuffix = (name: string, task: TaskKind) =>
-  `${(name || 'query-p1-1').replace(/-(kis|qa|trake)$/, '')}-${task}`
-
 // Hai chế độ chạy:
 //  - Bản build do chính backend phục vụ (cùng origin) -> gọi đường dẫn tương đối.
 //    Nhờ vậy chỉ cần MỘT cổng, không CORS, và forward cổng qua SSH/VPN chỉ phải
@@ -44,6 +41,14 @@ export const API_BASE =
   (import.meta.env.VITE_API_BASE as string | undefined) ??
   (import.meta.env.DEV ? `${window.location.protocol}//${window.location.hostname}:8445` : '')
 
+// Ảnh KEYFRAME (grid, zoom, poster, image chip) có thể tách sang media server
+// local riêng — ghi đè bằng VITE_MEDIA_BASE. Mặc định cùng API_BASE nên hành
+// vi không đổi. Frame không phải keyframe (neighbors) luôn đi API_BASE qua
+// frameUrl vì local không có chúng. Dùng `||` (không phải `??`) để chuỗi rỗng
+// từ docker-compose fallback sang API_BASE.
+export const MEDIA_BASE =
+  (import.meta.env.VITE_MEDIA_BASE as string | undefined) || API_BASE
+
 // Bài toán chỉ quyết định ĐỊNH DẠNG NỘP (giỏ đáp án + CSV + DRES).
 export type TaskKind = 'kis' | 'qa' | 'trake'
 export type FrameRef = {
@@ -54,6 +59,25 @@ export type FrameRef = {
   timestamp_ms: number
 }
 
+export type AsrMode = 'current' | 'bm25' | 'bm25p'
+export type SearchBody = {
+  stages: { queries: string[]; filters?: Filters; image_refs?: { video_id: string; frame_idx: number }[] }[]
+  top_k?: number
+  limit?: number
+  min_gap?: number
+  max_gap?: number
+  auto_translate?: boolean
+  exclude_refs?: { video_id: string; frame_idx: number }[]
+  asr_mode?: AsrMode
+}
+export type CompareResponse = {
+  results: Record<AsrMode, { chains: Chain[]; total: number; timings: { asr_ms: number; postprocess_ms: number } }>
+  translations: Record<string, string>
+  exclusions: Exclusion[]
+  shared_ms: number
+  comparison_elapsed_ms: number
+}
+
 export type Chain = {
   video_id: string
   frames: FrameRef[]
@@ -62,6 +86,10 @@ export type Chain = {
 }
 
 /** Một model đang thường trú trên GPU — /health khai ra để người dùng chung máy tra được. */
+// Một frame trong ô loại trừ: tổng số frame toàn kho bị ẩn, và vài frame bị
+// ẩn có điểm thấp nhất (chỗ dễ ẩn nhầm nhất).
+export type Exclusion = { ref: FrameRef; hidden: number; edge: { frame: FrameRef; score: number }[] }
+
 export type ResidentModel = {
   role: 'search' | 'translate'
   model: string
@@ -107,28 +135,18 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   return res.json()
 }
 
+async function get<T>(path: string): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`)
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
+  return res.json()
+}
+
 async function put<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
-  return res.json()
-}
-
-async function patch<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
-  return res.json()
-}
-
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`)
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
   return res.json()
 }
@@ -145,16 +163,16 @@ export const api = {
   // mỗi câu retrieve độc lập rồi giao mềm lại. Không gửi min_match — mặc định
   // ceil(M/2) của backend là nguồn sự thật duy nhất, y như top_k/limit.
   // 1 giai đoạn cho ra chuỗi 1 frame, đúng thứ tự của mode simi cũ.
-  search: (body: {
-    stages: { queries: string[]; filters?: Filters }[]
-    top_k?: number
-    limit?: number
-    min_gap?: number
-    max_gap?: number
-  }) => post<{ chains: Chain[]; total: number }>('/search', body),
+  search: (body: SearchBody) =>
+    post<{ chains: Chain[]; total: number; translations: Record<string, string>; exclusions: Exclusion[] }>(
+      '/search',
+      body,
+    ),
+
+  compareSearch: (body: SearchBody) => post<CompareResponse>('/search/compare', body),
 
   // Bản viết lại của MỘT dòng, không tìm kiếm. n=1: đo được là nhiều biến thể
-  // không cải thiện gì, kể cả khi chọn tốt nhất bằng đáp án (xem AGENTS.md §5).
+  // không cải thiện gì, kể cả khi chọn tốt nhất bằng đáp án.
   rewrite: (text: string, n = 1) => post<{ queries: string[] }>('/rewrite', { text, n }),
 
   // Toàn bộ video_id có trong DB, để UI cho chọn giới hạn tìm trong vài video.
@@ -165,6 +183,15 @@ export const api = {
   // được task hiện tại (chưa cấu hình, mạng lỗi) — verdicts luôn rỗng khi đó.
   // `task_kind` = định dạng nộp SUY RA từ taskGroup DRES ('kis'/'qa'/'trake'
   // /null) — chỉ để UI GỢI Ý "Nộp theo" đúng khớp, không tự đổi.
+  // Tham số cố định từ .env backend — UI chỉ đọc.
+  note: () => get<{ text: string }>('/note'),
+  setNote: (text: string) => put<{ text: string }>('/note', { text }),
+  dresEvaluation: () => get<{ evaluation_id: string }>('/dres/evaluation'),
+  setDresEvaluation: (evaluation_id: string) =>
+    put<{ evaluation_id: string }>('/dres/evaluation', { evaluation_id }),
+
+  config: () => get<{ trake_slots: number }>('/config'),
+
   verdicts: () =>
     get<{ task: string | null; task_kind: TaskKind | null; verdicts: Verdict[] }>('/verdicts'),
 
@@ -196,17 +223,16 @@ export const api = {
   // Không cần tham số nạp trước: gọi neighbors() đã kích hoạt backend nạp nền.
   // `w`: bỏ trống lấy ảnh gốc (ZoomView); truyền vào cho lưới ô nhỏ để backend
   // resize trước khi gửi — ảnh gốc 1280x720 nặng hơn nhiều so với ô hiển thị.
+  // imageUrl = KEYFRAME → MEDIA_BASE (có thể local); frameUrl = frame không
+  // phải keyframe (neighbors) → API_BASE luôn (local không có).
   imageUrl: (videoId: string, frameIdx: number, w?: number) =>
+    `${MEDIA_BASE}/frame/image?video_id=${encodeURIComponent(videoId)}&frame_idx=${frameIdx}${w ? `&w=${w}` : ''}`,
+
+  frameUrl: (videoId: string, frameIdx: number, w?: number) =>
     `${API_BASE}/frame/image?video_id=${encodeURIComponent(videoId)}&frame_idx=${frameIdx}${w ? `&w=${w}` : ''}`,
 
-  // #t=<giây> để trình duyệt tua thẳng tới khoảnh khắc. Backend trả nguyên file
-  // mp4 và Starlette xử lý header Range, nên tua không phải tải hết video.
-  videoUrl: (videoId: string, timeSec: number) =>
-    `${API_BASE}/frame/video?video_id=${encodeURIComponent(videoId)}#t=${Math.max(0, timeSec).toFixed(2)}`,
-
-  // Bộ HLS build sẵn (nếu video có) — trình duyệt chỉ tải segment quanh vị trí
-  // đang xem thay vì nguyên file mp4. Fallback về videoUrl() khi không có.
-  hlsUrl: (videoId: string) => `${API_BASE}/frame/hls/${encodeURIComponent(videoId)}/playlist.m3u8`,
+  // mp4 gốc, chỉ để lấy TIẾNG cho FramePlayer (Range 206 nên tua không tải hết).
+  videoUrl: (videoId: string) => `${API_BASE}/frame/video?video_id=${encodeURIComponent(videoId)}`,
 
   // Đẩy tin ngay khi bất kỳ ai sửa giỏ hàng (backend `core/ws_hub.py`) — chỉ
   // báo "có thay đổi", không mang nội dung, App tự reloadAllBaskets() khi
@@ -223,7 +249,7 @@ export const api = {
     // `validate.TASK_TYPES` nên giá trị khác không tồn tại, mà UI ĐỌC trường này
     // để dựng lại lựa chọn "Nộp theo" lúc mở trang (không còn ghi đè bằng 'kis').
     get: (key: string) =>
-      get<{ query_id: string; task_type: TaskKind; item: BasketItem | null; items: BasketCandidate[] }>(
+      get<{ query_id: string; task_type: TaskKind; chains: BasketChain[]; items: BasketCandidate[] }>(
         `/basket/${key}`,
       ),
     setType: (key: string, taskType: TaskKind) =>
@@ -246,107 +272,61 @@ export const api = {
     // answer trơn không kèm frame đã bỏ cùng ngày.
     submitItem: (key: string, item: { video_id: string; frame_idx: number; answer?: string }) =>
       post<DresSubmitReport>(`/basket/${key}/submit-item`, item),
-    // TRAKE: gán frame cho đúng một giai đoạn (0-based), không đụng giai đoạn khác.
-    setStage: (key: string, stage: number, item: { video_id: string; frame_idx: number }) =>
-      post<{ item: BasketItem | null }>(`/basket/${key}/stage/${stage}`, item),
-    // TRAKE: đặt CẢ chuỗi trong một request, thay hẳn đáp án cũ. Dùng cho nút nộp
-    // thẳng một chuỗi ở kết quả chain-search — không phải bỏ từng frame vào giỏ.
-    setStages: (key: string, item: { video_id: string; frame_ids: number[] }) =>
-      post<{ item: BasketItem | null }>(`/basket/${key}/stages`, item),
-    removeStage: (key: string, stage: number) =>
-      fetch(`${API_BASE}/basket/${key}/stage/${stage}`, { method: 'DELETE' }).then((r) => r.json()),
+    // TRAKE: thêm MỘT chuỗi mới vào danh sách (2026-09-15, đảo "giỏ chỉ giữ 1
+    // chuỗi" — người dùng chỉ ra "nhiều người mỗi người giữ 1 trake khác video
+    // được thì sao 1 người lại không"). KHÔNG thay hẳn đáp án cũ — cho phép
+    // giữ song song vài chuỗi đang nghi ngờ để so sánh trước khi nộp.
+    addChain: (key: string, chain: { video_id: string; frame_ids: (number | null)[] }) =>
+      post<{ chains: BasketChain[] }>(`/basket/${key}/chains`, chain),
+    removeChain: (key: string, chainIdx: number) =>
+      fetch(`${API_BASE}/basket/${key}/chains/${chainIdx}`, { method: 'DELETE' }).then((r) => r.json()),
+    // TRAKE: gán frame cho đúng một giai đoạn (0-based) của chuỗi `chainIdx`.
+    setChainStage: (
+      key: string,
+      chainIdx: number,
+      stage: number,
+      item: { video_id: string; frame_idx: number },
+    ) => post<{ chains: BasketChain[] }>(`/basket/${key}/chains/${chainIdx}/stage/${stage}`, item),
+    removeChainStage: (key: string, chainIdx: number, stage: number) =>
+      fetch(`${API_BASE}/basket/${key}/chains/${chainIdx}/stage/${stage}`, { method: 'DELETE' }).then((r) =>
+        r.json(),
+      ),
+    // TRAKE: mở thêm MỘT ô trống ở cuối chuỗi `chainIdx` (chưa chọn frame) —
+    // lưu lại ở backend nên ai mở team-strip cũng thấy ô đang mở, không chỉ
+    // riêng người bấm. No-op nếu đã chạm trần TRAKE_SLOTS.
+    revealChainStage: (key: string, chainIdx: number) =>
+      post<{ chains: BasketChain[] }>(`/basket/${key}/chains/${chainIdx}/stage/reveal`, {}),
     validate: (key: string, nStages?: number) =>
       get<{ ok: boolean; errors: string[]; warnings: string[] }>(
         `/basket/${key}/validate${nStages ? `?n_stages=${nStages}` : ''}`,
       ),
-    // TRAKE-only: nộp cả chuỗi trong `item.frame_ids`. KIS/Q&A dùng submitItem.
-    submitDres: (key: string, nStages?: number) =>
+    // TRAKE nộp thẳng chuỗi (có thể 1 frame) theo N của riêng lần nộp — không đụng giỏ.
+    submitTrake: (key: string, item: { video_id: string; frame_ids: number[] }, nStages: number) =>
+      post<DresSubmitReport>(`/basket/${key}/submit-trake?n_stages=${nStages}`, item),
+    // TRAKE-only: nộp MỘT chuỗi `chainIdx` trong danh sách. KIS/Q&A dùng submitItem.
+    submitDres: (key: string, chainIdx: number, nStages?: number) =>
       post<DresSubmitReport>(
-        `/basket/${key}/submit-dres${nStages ? `?n_stages=${nStages}` : ''}`,
+        `/basket/${key}/chains/${chainIdx}/submit-dres${nStages ? `?n_stages=${nStages}` : ''}`,
         {},
       ),
   },
 
-  /** Nộp bài vòng sơ tuyển (CSV) — đường HOÀN TOÀN tách khỏi `basket` ở trên
-   *  (nộp DRES trực tiếp). MỘT danh sách mỗi người tại một thời điểm: xong một
-   *  query thì xuất CSV rồi `clear()`. Gỡ tính năng: xoá khối này +
-   *  Round1Panel.tsx. */
-  round1: {
-    get: (user: string) => get<Round1List>(`/round1/list?user=${encodeURIComponent(user)}`),
-    setMeta: (user: string, name: string, task: TaskKind) =>
-      put<Round1List>(`/round1/list?user=${encodeURIComponent(user)}`, { name, task }),
-    clear: (user: string) =>
-      fetch(`${API_BASE}/round1/list?user=${encodeURIComponent(user)}`, { method: 'DELETE' }).then(
-        (r) => r.json() as Promise<Round1List>,
-      ),
-    addRow: (user: string, row: Round1RowIn) =>
-      post<{ list: Round1List; duplicate: boolean }>(
-        `/round1/list/rows?user=${encodeURIComponent(user)}`,
-        row,
-      ),
-    // Đổ nguyên danh sách kết quả vào các chỗ còn trống — backend tự bỏ dòng
-    // trùng và tự dừng ở 100, UI không phải tính còn bao nhiêu chỗ.
-    addRows: (user: string, rows: Round1RowIn[]) =>
-      post<{ list: Round1List; added: number }>(
-        `/round1/list/rows/bulk?user=${encodeURIComponent(user)}`,
-        { rows },
-      ),
-    setAnswer: (user: string, rank: number, answer: string) =>
-      patch<Round1List>(`/round1/list/rows/${rank}/answer?user=${encodeURIComponent(user)}`, {
-        answer,
-      }),
-    // Q&A: gõ answer MỘT lần rồi lan ra — 100 dòng trải trên 27-73 video khác
-    // nhau (đo trên kho thật) nên không ai gõ nổi từng dòng.
-    spreadAnswer: (user: string, rank: number) =>
-      patch<{ list: Round1List; touched: number }>(
-        `/round1/list/rows/${rank}/answer/spread?user=${encodeURIComponent(user)}`,
-        {},
-      ),
-    fillEmptyAnswers: (user: string) =>
-      patch<{ list: Round1List; filled: number }>(
-        `/round1/list/answers/fill-empty?user=${encodeURIComponent(user)}`,
-        {},
-      ),
-    reorder: (user: string, rank: number, newRank: number) =>
-      patch<Round1List>(`/round1/list/rows/${rank}/reorder?user=${encodeURIComponent(user)}`, {
-        new_rank: newRank,
-      }),
-    removeRow: (user: string, rank: number) =>
-      fetch(`${API_BASE}/round1/list/rows/${rank}?user=${encodeURIComponent(user)}`, {
-        method: 'DELETE',
-      }).then((r) => r.json() as Promise<Round1List>),
-    csvUrl: (user: string) => `${API_BASE}/round1/list/csv?user=${encodeURIComponent(user)}`,
-  },
+
 }
 
-/** Một dòng trong file CSV nộp sơ tuyển. `rank` = thứ tự dòng, backend tự gán
- *  khi thêm và tự dồn lại khi xoá — UI không bao giờ tự tính `rank`. */
-export type Round1Row = {
-  rank: number
-  video_id: string
-  frame_idx?: number
-  answer?: string
-  frame_ids?: number[]
-}
-
-/** `name` = tên file CSV sẽ tải về, `task` quyết định hình dạng mỗi dòng. */
-export type Round1List = { name: string; task: TaskKind; rows: Round1Row[] }
-
-/** Payload thêm dòng — router lọc field theo `task` của danh sách. */
-export type Round1RowIn = {
-  video_id: string
-  frame_idx?: number
-  answer?: string
-  frame_ids?: number[]
-}
-
-/** TRAKE only — một phần tử mỗi giai đoạn, null nghĩa là giai đoạn đó chưa chọn frame. */
-export type BasketItem = {
+/** TRAKE only — MỘT chuỗi trong danh sách `chains` (2026-09-15, đảo "giỏ chỉ
+ *  giữ 1 chuỗi": một user giữ được nhiều chuỗi song song để so sánh trước khi
+ *  nộp). `frame_ids[i]` là frame của giai đoạn i, null nghĩa là chưa chọn. */
+export type BasketChain = {
   video_id: string
   frame_ids: (number | null)[]
   /** Đã nộp lên DRES. Chuỗi KHÔNG bị xoá sau khi nộp (2026-09-03); mọi thao tác
    *  sửa chuỗi ở backend làm rụng cờ này. */
   submitted?: boolean
+  /** epoch giây lúc chuỗi được thêm vào (2026-09-15) — team-strip sắp theo
+   *  cái này, không theo thứ tự user. Thiếu (chuỗi cũ trước tính năng này,
+   *  hoặc nâng cấp từ `item` đơn) coi như 0. */
+  added_at?: number
 }
 
 /** KIS/Q&A — một ứng viên trong danh sách nhiều ứng viên của `items`. Answer
@@ -357,6 +337,9 @@ export type BasketCandidate = {
   /** Đã nộp lên DRES. Ứng viên KHÔNG bị xoá khỏi giỏ sau khi nộp (2026-09-03) —
    *  cờ này chỉ để MẮT phân biệt, nộp lại vẫn được. */
   submitted?: boolean
+  /** epoch giây lúc thêm vào giỏ (2026-09-15) — team-strip sắp theo cái này,
+   *  không theo thứ tự user. Thiếu (dữ liệu cũ trước tính năng này) coi như 0. */
+  added_at?: number
 }
 
 /** Phán quyết DRES cho một frame đã nộp, khoá theo TASK ĐANG ACTIVE (xem
@@ -368,18 +351,24 @@ export type Verdict = {
   user: string
 }
 
-type DresSubmitReport = {
+export type DresSubmitReport = {
   ok: boolean
   submitted: number
   errors: string[]
   /** Phán quyết của CHÍNH lần nộp này, thẳng từ response DRES — null khi
    *  DRES không trả về được (không chặn `ok`, tính năng phụ). */
   verdict: Verdict['verdict'] | null
+  description: string | null
 }
 
-/** Đổi frame sang mm:ss.s để hiển thị. fps mặc định 25 chỉ dùng khi thiếu dữ liệu. */
+/** Đổi giây sang mm:ss.s để hiển thị. */
+export function secToTime(sec: number): string {
+  const m = Math.floor(sec / 60)
+  return `${String(m).padStart(2, '0')}:${(sec % 60).toFixed(1).padStart(4, '0')}`
+}
+
+/** Đổi frame sang mm:ss.s. fps mặc định 25 — chỉ đúng cho video CFR; video VFR
+ *  (N001–N100) phải dùng `time_s` thật mà backend trả kèm frame, không hàm này. */
 export function frameToTime(frameIdx: number, fps = 25): string {
-  const total = frameIdx / (fps || 25)
-  const m = Math.floor(total / 60)
-  return `${String(m).padStart(2, '0')}:${(total % 60).toFixed(1).padStart(4, '0')}`
+  return secToTime(frameIdx / (fps || 25))
 }

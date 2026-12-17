@@ -24,8 +24,9 @@ from config import settings
 from core import video
 from core.align import align_video
 from core.context import Context
+from core.models.translate import auto_translations
 from core.retrieval import search
-from core.schemas import Candidate, Chain, FrameRef, SearchRequest, SearchResponse
+from core.schemas import Candidate, Chain, Exclusion, FrameRef, SearchRequest, SearchResponse
 
 
 def solve(req: SearchRequest, ctx: Context) -> SearchResponse:
@@ -46,15 +47,24 @@ def solve(req: SearchRequest, ctx: Context) -> SearchResponse:
     ứng viên ở TẤT CẢ các giai đoạn — video thiếu dù một giai đoạn cũng không
     thể đúng (xem core/align.py::align_video).
     """
-    encoder = ctx.encoder()
+    encoder, translations, hidden, exclusions = prepare_request(req, ctx)
+    # Chỉ hạ cho lượt đã đo (2026-12-03, 60 câu: R@20/R@50 như 5000, nhanh gấp đôi). Nhiều
+    # giai đoạn, nhiều câu và lọc object đều giao tập ứng viên nên vẫn cần độ sâu đầy đủ.
+    first = req.stages[0]
+    simple = (len(req.stages) == 1 and not first.filters.objects
+              and len([q for q in first.queries if q.strip()]) + len(first.image_refs) == 1)
+    top_k = min(req.top_k, 2000) if simple else req.top_k
 
     def _stage(st) -> List[Candidate]:
-        return search(
+        return [c for c in search(
             encoder=encoder, milvus=ctx.milvus, elastic=ctx.elastic,
             queries=st.queries, filters=st.filters,
-            top_k=req.top_k, min_match=st.effective_min_match(),
+            top_k=top_k, min_match=st.effective_min_match(),
             read_api=ctx.read_api, mongo=ctx.mongo,
-        )
+            image_refs=st.image_refs,
+            translations=translations,
+            **({"asr_mode": req.asr_mode} if req.asr_mode != "current" else {}),
+        ) if (c.frame.video_id, c.frame.frame_idx) not in hidden]
 
     if len(req.stages) == 1:
         per_stage: List[List[Candidate]] = [_stage(req.stages[0])]
@@ -64,6 +74,34 @@ def solve(req: SearchRequest, ctx: Context) -> SearchResponse:
             # per_stage[i] phải là giai đoạn i, không phải cái xong trước.
             per_stage = list(executor.map(_stage, req.stages))
 
+    results, total = assemble(req, per_stage)
+    return SearchResponse(chains=results, total=total, translations=translations, exclusions=exclusions)
+
+
+def prepare_request(req, ctx):
+    encoder = ctx.encoder()
+    # Dịch MỘT lô cho mọi câu của mọi giai đoạn, trước khi mở pool: một lượt
+    # generate cho cả lô rẻ hơn mỗi giai đoạn tự dịch rồi tranh nhau model.
+    translations = (
+        auto_translations([q for st in req.stages for q in st.queries if q.strip()])
+        if req.auto_translate else {}
+    )
+
+    near = (
+        ctx.milvus.near_duplicates(encoder.collection, req.exclude_refs, settings.EXCLUDE_SIMILARITY)
+        if req.exclude_refs else []
+    )
+    hidden = {(f.video_id, f.frame_idx) for hits in near for f, _ in hits}
+
+    exclusions = [
+        Exclusion(ref=ref, hidden=len(hits), edge=[Candidate(frame=f, score=s) for f, s in hits[-4:]])
+        for ref, hits in zip(req.exclude_refs, near)
+    ]
+    return encoder, translations, hidden, exclusions
+
+
+def assemble(req, per_stage):
+    """Apply the same single-stage shortcut or temporal DP to any ranking."""
     n_stages = len(req.stages)
     if n_stages == 1:
         # Không có bước chuyển DP nào, nên align_video chỉ bọc mỗi ứng viên thành
@@ -98,4 +136,4 @@ def solve(req: SearchRequest, ctx: Context) -> SearchResponse:
     for c in results:
         c.image_urls = [video.image_url(c.video_id, f.frame_idx) for f in c.frames]
 
-    return SearchResponse(chains=results, total=total)
+    return results, total

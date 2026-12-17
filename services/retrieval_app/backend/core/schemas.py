@@ -4,14 +4,18 @@ Router chỉ nhận/trả các kiểu ở file này. Cần thêm trường cho m
 riêng thì dùng Candidate.extra thay vì mở rộng hợp đồng.
 """
 import math
-from typing import Dict, List, Optional
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Literal
 
 from pydantic import BaseModel, Field
 
 from config import settings
 
 
-class FrameRef(BaseModel):
+# dataclass chứ không BaseModel: mỗi /search dựng hàng nghìn FrameRef/Candidate, validate
+# từng cái là phần CPU giữ GIL lớn nhất. Pydantic vẫn validate chúng khi nằm trong request.
+@dataclass(slots=True)
+class FrameRef:
     """Trỏ tới đúng một khung hình.
 
     Vì sao tách frame_idx và keyframe_id: đề thi chấm theo chỉ số frame GỐC
@@ -27,14 +31,15 @@ class FrameRef(BaseModel):
     timestamp_ms: int = 0
 
 
-class Candidate(BaseModel):
+@dataclass(slots=True)
+class Candidate:
     """Một ứng viên trả về từ retrieval, kèm điểm và bằng chứng."""
 
     frame: FrameRef
     score: float
-    matched_queries: List[int] = Field(default_factory=list)  # chỉ số các query đã khớp
+    matched_queries: List[int] = field(default_factory=list)  # chỉ số các query đã khớp
     image_url: str = ""
-    extra: Dict[str, object] = Field(default_factory=dict)    # chỗ cho từng task tự mở rộng
+    extra: Dict[str, object] = field(default_factory=dict)    # chỗ cho từng task tự mở rộng
 
 
 class Chain(BaseModel):
@@ -102,20 +107,28 @@ class Stage(BaseModel):
 
     queries: List[str] = Field(default_factory=list)
     filters: Filters = Field(default_factory=Filters)
+    # Ảnh mẫu (kéo-thả một frame vào giai đoạn) — vế thêm cho nhánh milvus,
+    # bình đẳng với các câu chữ: mỗi ảnh cũng là một "câu" tự encode qua
+    # encode_image thay vì encode_text (xem core/retrieval.py::search).
+    image_refs: List[FrameRef] = Field(default_factory=list)
     # None = tự tính ceil(M/2): đòi khớp quá nửa số vế thì cân được recall và
     # nhiễu; ép min_match = M thường ra rỗng khi cảnh được tả nhiều vế.
     min_match: Optional[int] = Field(None, ge=1)
 
     def effective_min_match(self) -> int:
-        # Đếm theo câu CÓ CHỮ, không phải len(queries): UI gửi cả ô gợi ý còn
-        # trống, để nguyên thì 1 câu thật + 2 ô trống thành min_match=2 và nhánh
-        # milvus luôn rỗng.
+        # Đếm theo câu CÓ CHỮ cộng số ảnh, không phải len(queries): UI gửi cả ô
+        # gợi ý còn trống, để nguyên thì 1 câu thật + 2 ô trống thành
+        # min_match=2 và nhánh milvus luôn rỗng.
         used = [q for q in self.queries if q.strip()]
-        if not used:
+        total = len(used) + len(self.image_refs)
+        if total == 0:
             return 1
         if self.min_match is not None:
-            return min(self.min_match, len(used))
-        return max(1, math.ceil(len(used) * settings.DEFAULT_MIN_MATCH_RATIO))
+            return min(self.min_match, total)
+        return max(1, math.ceil(total * settings.DEFAULT_MIN_MATCH_RATIO))
+
+
+AsrMode = Literal["current", "bm25", "bm25p"]
 
 
 class SearchRequest(BaseModel):
@@ -129,9 +142,28 @@ class SearchRequest(BaseModel):
 
     stages: List[Stage] = Field(..., min_length=1)
     top_k: int = Field(settings.TOP_K, ge=1, le=settings.MILVUS_MAX_TOP_K)
-    limit: int = Field(settings.MAX_ANSWERS, ge=1, le=settings.MAX_ANSWERS)
+    # Mặc định vẫn đúng trần điểm số (MAX_ANSWERS=100); UI có thể xin thêm cho
+    # tới MAX_ANSWERS_BROWSE (nút "Load more", chỉ để duyệt tìm ảnh đúng — xem
+    # settings.py) mà không đụng số dùng để tính điểm.
+    limit: int = Field(settings.MAX_ANSWERS, ge=1, le=settings.MAX_ANSWERS_BROWSE)
     min_gap: int = Field(settings.TRAKE_MIN_GAP, ge=0)
     max_gap: int = Field(settings.TRAKE_MAX_GAP, ge=1)
+    # Câu có dấu được dịch (envit5) rồi CỘNG vector với chính nó — xem
+    # retrieval.retrieve_per_query. UI cho tắt ở nút ⚙.
+    asr_mode: AsrMode = "current"
+    auto_translate: bool = True
+    # Ô loại trừ (intro/logo lặp giữa nhiều video): ẩn khỏi MỌI giai đoạn các
+    # frame gần như y hệt những frame này (settings.EXCLUDE_SIMILARITY).
+    exclude_refs: List[FrameRef] = Field(default_factory=list)
+
+
+class Exclusion(BaseModel):
+    """Một frame trong ô loại trừ: ẩn bao nhiêu frame toàn kho, và vài frame bị
+    ẩn có điểm THẤP nhất — chỗ dễ ẩn nhầm nhất, để người dùng nhìn là biết."""
+
+    ref: FrameRef
+    hidden: int
+    edge: List[Candidate]  # score = cosine với ref
 
 
 class SearchResponse(BaseModel):
@@ -143,4 +175,21 @@ class SearchResponse(BaseModel):
 
     chains: List[Chain] = Field(default_factory=list)
     total: int
+    # {câu người dùng gõ: bản dịch đã trộn vào} — để UI hiện cạnh ô Query.
+    translations: Dict[str, str] = Field(default_factory=dict)
+    exclusions: List[Exclusion] = Field(default_factory=list)
 
+
+
+class CompareResult(BaseModel):
+    chains: List[Chain] = Field(default_factory=list)
+    total: int
+    timings: Dict[str, float]
+
+
+class CompareResponse(BaseModel):
+    results: Dict[str, CompareResult]
+    translations: Dict[str, str] = Field(default_factory=dict)
+    exclusions: List[Exclusion] = Field(default_factory=list)
+    shared_ms: float
+    comparison_elapsed_ms: float

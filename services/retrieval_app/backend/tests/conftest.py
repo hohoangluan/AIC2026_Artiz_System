@@ -15,6 +15,8 @@ BACKEND = Path(__file__).resolve().parents[1]
 # .pydeps là nơi cài dependency riêng (host không cho pip install toàn cục).
 sys.path.insert(0, str(BACKEND / ".pydeps"))
 sys.path.insert(0, str(BACKEND))
+# Ba nhánh caption cần model bge/viemb + Milvus thật mà stub unit không có; .env bật (w=3) làm 21 test unit đỏ oan.
+os.environ["RRF_W_CAPTION"] = "0"
 
 
 def pytest_configure(config):

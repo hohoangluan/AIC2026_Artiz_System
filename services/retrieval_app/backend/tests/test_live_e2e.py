@@ -178,7 +178,7 @@ def test_chain_tra_chuoi_dung_so_giai_doan_va_dung_thu_tu(live):
             # top_k phải đủ lớn để cùng một video có ứng viên ở CẢ ba giai đoạn.
             # Corpus càng nhiều video thì ứng viên càng trải mỏng, top_k nhỏ sẽ
             # không video nào đủ ba giai đoạn và DP trả rỗng.
-            top_k=1500,
+            top_k=5000,
             limit=5,
         ),
         live,
@@ -208,7 +208,8 @@ def test_luong_gio_dap_an_den_file_csv(live):
     b.add_item(qid, first.video_id, first.frame_idx)
     # Nhiều ứng viên cùng lúc — giỏ không còn thay hẳn nữa, cộng dồn được.
     doc = b.add_item(qid, second.video_id, second.frame_idx)
-    assert doc["items"] == [
+    items = [{k: v for k, v in it.items() if k != "added_at"} for it in doc["items"]]
+    assert items == [
         {"video_id": first.video_id, "frame_idx": first.frame_idx},
         {"video_id": second.video_id, "frame_idx": second.frame_idx},
     ]
@@ -267,7 +268,7 @@ def test_nap_nen_lam_am_cache_cua_so_frame(live):
     if video_util.video_path(video_id) is None:
         pytest.skip("Khong co file mp4")
 
-    video_util._CACHE.clear()
+    video_util._THUMB_CACHE.clear()
     center, window, step = 20000, 120, 10
     idxs = video_util.neighbor_indices(center, window, window, step, video_util.frame_count(video_id))
 
@@ -278,16 +279,17 @@ def test_nap_nen_lam_am_cache_cua_so_frame(live):
     assert submit < 0.05, "warm_window chan luong goi (%.2fs)" % submit
 
     deadline = time.time() + 30
-    while time.time() < deadline and len(video_util._CACHE) < len(idxs):
+    thumb = lambda i: video_util._thumb_get((video_id, i, video_util.settings.THUMB_WIDTH))
+    while time.time() < deadline and any(thumb(i) is None for i in idxs):
         time.sleep(0.2)
 
-    cached = sum(1 for i in idxs if video_util._cache_get(video_id, i) is not None)
+    cached = sum(1 for i in idxs if thumb(i) is not None)
     print("\n[warm] nap nen xong %d/%d anh" % (cached, len(idxs)))
     assert cached == len(idxs), "Nap nen thieu anh"
 
     t0 = time.time()
     for i in idxs:
-        assert video_util.get_jpeg(video_id, i)
+        assert video_util.get_grid_thumb(video_id, i)
     print("[warm] doc %d anh tu cache: %.3fs" % (len(idxs), time.time() - t0))
     assert time.time() - t0 < 0.1
 

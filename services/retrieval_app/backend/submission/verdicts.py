@@ -1,5 +1,5 @@
 """Phán quyết DRES (CORRECT/WRONG/INDETERMINATE/UNDECIDABLE/PARTIALLY_CORRECT)
-cho mỗi frame đã nộp — xem AGENTS.md §3.5.
+cho mỗi frame đã nộp.
 
 Mỗi lần nộp lên DRES (`POST /submit`) trả về đúng MỘT phán quyết cho cả
 submission đó (`SuccessfulSubmissionsStatus.submission`, xác nhận qua OpenAPI

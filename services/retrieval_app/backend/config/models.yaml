@@ -8,11 +8,10 @@
 #   tên collection Milvus và số chiều đi kèm, nên không thể encode bằng model này
 #   rồi search nhầm collection của model khác.
 # llm.*: tên model Gemini, gọi qua REST. Thiếu GEMINI_API_KEY thì các tính năng
-#   này tự tắt, retrieval vẫn chạy bình thường. Free tier tính quota THEO TỪNG
-#   MODEL, nên đụng trần 1.500 req/ngày thì đổi một trong hai sang
-#   gemini-3.1-flash-lite để có túi quota thứ hai.
+#   này tự tắt, retrieval vẫn chạy bình thường.
+# rewriter đã bỏ (2026-09-18): /rewrite giờ dùng model dịch tại chỗ (envit5),
+#   không còn gọi Gemini.
 search:
   retriever: siglip2
 llm:
-  rewriter: gemini-3.5-flash-lite
   vlm: gemini-3.5-flash-lite

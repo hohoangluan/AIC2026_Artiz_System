@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from core import search as search_core
+from core import search_compare
 from core.context import Context, get_context
 from core.llm.rewrite import rewrite_queries
 from core.schemas import (
@@ -16,17 +17,24 @@ from core.schemas import (
     QaAnswer,
     SearchRequest,
     SearchResponse,
+    CompareResponse,
 )
 from core.vqa import answer_one
+
+# rewrite_queries giờ dùng model dịch tại chỗ, không cần Gemini.
 
 router = APIRouter(tags=["search"])
 
 
 @router.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest, ctx: Context = Depends(get_context)) -> SearchResponse:
-    """Một cửa vào cho cả hai mode. `mode` chọn cách tìm; bài toán đem nộp không
-    liên quan tới đây."""
+    """Retrieve ordered stages with the requested ASR ranking method."""
     return search_core.solve(req, ctx)
+
+
+@router.post("/search/compare", response_model=CompareResponse)
+def compare(req: SearchRequest, ctx: Context = Depends(get_context)) -> CompareResponse:
+    return search_compare.solve(req, ctx)
 
 
 @router.get("/objects")
@@ -57,17 +65,17 @@ class RewriteRequest(BaseModel):
 
 
 @router.post("/rewrite")
-def rewrite(req: RewriteRequest, ctx: Context = Depends(get_context)) -> dict:
-    """Xin các biến thể tiếng Anh của MỘT dòng mô tả, không tìm kiếm gì cả.
+def rewrite(req: RewriteRequest) -> dict:
+    """Dịch MỘT dòng mô tả sang tiếng Anh bằng model dịch tại chỗ (envit5).
+
+    Trước đây gọi Gemini. Giờ dùng thẳng model dịch: nhanh hơn, không phụ thuộc
+    mạng, không tốn quota Gemini.
 
     Vẫn trả DANH SÁCH (một phần tử) chứ không trả thẳng chuỗi: UI hiện nó thành
     một chip bấm-để-điền, nên câu tiếng Việt gốc còn nguyên trong ô cho tới lúc
     người dùng đồng ý thay. Tự điền đè là mất bản gốc không lấy lại được.
     """
-    model = ctx.llm_model("rewriter")
-    if not (model and ctx.gemini.available()):
-        return {"queries": []}
-    out = rewrite_queries(req.text, ctx.gemini, ctx.llm_cache, model, n=req.n)
+    out = rewrite_queries(req.text)
     return {"queries": out or []}
 
 

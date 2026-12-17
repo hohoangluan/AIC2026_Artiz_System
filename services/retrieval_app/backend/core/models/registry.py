@@ -38,3 +38,16 @@ def _siglip2() -> Encoder:
 
 
 register("siglip2", _siglip2)
+
+
+def _caption_encoder(name: str, model_id: str) -> Callable[[], Encoder]:
+    def factory() -> Encoder:
+        from core.models.textembed import TextEmbedEncoder
+
+        return TextEmbedEncoder(name, model_id, "caption_%s" % name)
+
+    return factory
+
+
+register("bge", _caption_encoder("bge", "BAAI/bge-m3"))
+register("viemb", _caption_encoder("viemb", "AITeamVN/Vietnamese_Embedding"))

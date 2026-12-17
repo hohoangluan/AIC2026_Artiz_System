@@ -33,9 +33,11 @@ MAPPING = {
             "shot_id":      {"type": "keyword"},
             "frame_idx":    {"type": "long"},
             "timestamp_ms": {"type": "long"},
-            "ocr_text":    {"type": "text", "analyzer": "vi_analyzer", "copy_to": "content_all"},
-            # OCR có 2 nguồn: PaddleOCR gốc (ocr_text) và bản đã hiệu đính qua
-            # NVIDIA API ở bước OCR hiệu đính — giữ riêng để A/B.
+            # ocr_text.exact giữ dấu: OCR Gemma đọc đúng dấu, search_ocr cộng điểm frame khớp đúng dấu.
+            "ocr_text":    {"type": "text", "analyzer": "vi_analyzer", "copy_to": "content_all",
+                            "fields": {"exact": {"type": "text", "analyzer": "vi_analyzer_strict"}}},
+            # OCR có 2 nguồn: OCR Gemma gốc (ocr_text) và bản đã hiệu đính
+            # (ocr_api) — giữ riêng để so sánh chất lượng.
             "ocr_api":     {"type": "text", "analyzer": "vi_analyzer", "copy_to": "content_all"},
             "caption":     {"type": "text", "analyzer": "vi_analyzer", "copy_to": "content_all"},
             "transcript":  {"type": "text", "analyzer": "vi_analyzer_strict", "copy_to": "content_all"},

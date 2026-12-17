@@ -1,4 +1,5 @@
 """Điểm vào FastAPI cho backend retrieval AIC 2026."""
+import gc
 from pathlib import Path
 
 import httpx
@@ -12,7 +13,7 @@ from starlette.background import BackgroundTask
 from config import settings
 from core.context import get_context
 from core.errors import FilterUnavailable, RetrievalUnavailable
-from round1.router import router as round1_router
+from core.models.registry import get_encoder
 from routers import submission, tasks
 
 app = FastAPI(title="AIC2026 Retrieval Backend", version="0.1.0")
@@ -39,11 +40,10 @@ class _GzipTextOnly(GZipMiddleware):
     """
 
     _RAW = ("/frame/image", "/frame/video")
-    _RAW_PREFIX = "/frame/hls/"
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
-        if scope["type"] == "http" and (path in self._RAW or path.startswith(self._RAW_PREFIX)):
+        if scope["type"] == "http" and path in self._RAW:
             await self.app(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
@@ -56,12 +56,10 @@ app.add_middleware(_GzipTextOnly, minimum_size=1000)
 app.include_router(tasks.router)
 app.include_router(submission.router)
 app.include_router(submission.verdicts_router)
-# Nộp bài vòng sơ tuyển (CSV/zip) — module độc lập, gỡ bằng xoá round1/ + dòng này.
-app.include_router(round1_router)
 
 
 # ── Proxy /frame/* sang process ảnh riêng (image_main.py) ────────────────
-# Xem AGENTS.md §3.4/§4: /frame/* (đọc đĩa, decode mp4) tách process để không
+# /frame/* (đọc đĩa, decode mp4) tách process để không
 # tranh GIL với /search CPU-bound. Proxy async (httpx) nên process NÀY không
 # bị chặn chờ — GIL của process search rảnh ngay khi await; việc đọc/decode
 # thật sự chạy trên GIL riêng của process ảnh.
@@ -133,17 +131,24 @@ def _load_resident_models() -> dict:
     except Exception as e:
         detail.append("%s: %s" % (type(e).__name__, e))
 
-    # Model dịch là DỰ PHÒNG cho /rewrite, không phải thứ search cần. Hết VRAM
-    # cho nó thì bỏ qua chứ không kéo `ready` xuống false — gpu_watch.sh sẽ poll
-    # mãi và người đọc log tưởng retriever chưa lên.
+    # Model dịch là ĐƯỜNG CHÍNH cho /rewrite (trước đây là dự phòng Gemini, giờ
+    # dùng luôn). Hết VRAM cho nó thì bỏ qua chứ không kéo `ready` xuống false
+    # — rewrite không nằm trong đường tìm kiếm nên hệ thống vẫn chạy.
     try:
         from core.models.translate import get_translator
 
         get_translator()
     except Exception as e:
-        print("[startup] chua nap duoc model dich (rewrite van dung Gemini): %s" % e)
+        print("[startup] chua nap duoc model dich (/rewrite se khong hoat dong): %s" % e)
 
-    out = {"ready": not detail, "models": ctx.gpu_status()}
+    if settings.RRF_W_CAPTION:
+        for name in ("bge", "viemb"):
+            try:
+                get_encoder(name)
+            except Exception as e:
+                detail.append("%s: %s: %s" % (name, type(e).__name__, e))
+
+    out ={"ready": not detail, "models": ctx.gpu_status()}
     if detail:
         out["detail"] = " | ".join(detail)
     return out
@@ -152,6 +157,12 @@ def _load_resident_models() -> dict:
 @app.on_event("startup")
 def preload_models():
     print("[startup] nap model thuong tru:", _load_resident_models())
+    # Hàng triệu object của torch/transformers/model sống suốt đời process; mỗi /search
+    # tạo ~15k object pydantic làm GC chạy liên tục và lần nào cũng quét lại đống đó.
+    # Freeze MỘT lần ở đây (không ở /warmup — gpu_watch gọi 20s/lần, sẽ đóng băng
+    # luôn rác của request). Object bị freeze không bao giờ được GC vòng thu hồi, nên
+    # chỉ hợp vì model không bao giờ bị gỡ ra nạp lại.
+    gc.freeze()
 
 
 @app.get("/warmup")

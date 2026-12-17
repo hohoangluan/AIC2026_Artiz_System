@@ -11,7 +11,7 @@ from config import settings
 
 
 def test_khong_gpu_nao_du_vram_nem_loi(monkeypatch):
-    monkeypatch.setattr(settings, "GPU_ID", None)
+    monkeypatch.setattr(settings, "SIGCLIP_GPU_ID", None)
     monkeypatch.setattr(settings, "MIN_FREE_VRAM_MB", 2500)
     monkeypatch.setattr(
         subprocess, "check_output",
@@ -22,7 +22,7 @@ def test_khong_gpu_nao_du_vram_nem_loi(monkeypatch):
 
 
 def test_co_gpu_du_vram_tra_ve_cuda_idx(monkeypatch):
-    monkeypatch.setattr(settings, "GPU_ID", None)
+    monkeypatch.setattr(settings, "SIGCLIP_GPU_ID", None)
     monkeypatch.setattr(settings, "MIN_FREE_VRAM_MB", 2500)
     monkeypatch.setattr(
         subprocess, "check_output",
@@ -32,7 +32,7 @@ def test_co_gpu_du_vram_tra_ve_cuda_idx(monkeypatch):
 
 
 def test_nvidia_smi_loi_nem_gpu_unavailable(monkeypatch):
-    monkeypatch.setattr(settings, "GPU_ID", None)
+    monkeypatch.setattr(settings, "SIGCLIP_GPU_ID", None)
 
     def boom(*a, **k):
         raise subprocess.CalledProcessError(1, "nvidia-smi")
@@ -42,11 +42,11 @@ def test_nvidia_smi_loi_nem_gpu_unavailable(monkeypatch):
         settings.pick_device()
 
 
-def test_gpu_id_dat_thi_dung_luon_khong_goi_nvidia_smi(monkeypatch):
-    monkeypatch.setattr(settings, "GPU_ID", "3")
+def test_sigclip_gpu_id_dat_thi_dung_luon_khong_goi_nvidia_smi(monkeypatch):
+    monkeypatch.setattr(settings, "SIGCLIP_GPU_ID", "3")
 
     def boom(*a, **k):
-        raise AssertionError("khong duoc goi nvidia-smi khi da co GPU_ID")
+        raise AssertionError("khong duoc goi nvidia-smi khi da co SIGCLIP_GPU_ID")
 
     monkeypatch.setattr(subprocess, "check_output", boom)
     assert settings.pick_device() == "cuda:3"

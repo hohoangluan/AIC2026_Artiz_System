@@ -43,21 +43,34 @@ def test_qa_csv_answer_co_dau_ngoac_kep_duoc_escape():
     assert csv == 'V1,1,"nói ""chào"""\n'
 
 
-def test_trake_sai_thu_tu_bi_chan():
+def test_trake_khong_bat_buoc_tang_dan():
     issues = validate.validate("trake", {"video_id": "V1", "frame_ids": [100, 50, 200]})
-    assert any("khong tang dan" in str(i) for i in validate.blocking(issues))
+    assert not validate.blocking(issues)
 
 
-def test_trake_thieu_frame_so_voi_so_giai_doan():
-    issues = validate.validate("trake", {"video_id": "V1", "frame_ids": [1, 2]}, n_stages=4)
-    assert any("truy van can 4" in str(i) for i in validate.blocking(issues))
+def test_trake_thua_frame_so_voi_so_giai_doan():
+    issues = validate.validate("trake", {"video_id": "V1", "frame_ids": [1, 2, 3, 4]}, n_stages=3)
+    assert any("chi co 3 giai doan" in str(i) for i in validate.blocking(issues))
 
 
-def test_trake_giai_doan_chua_chon_bi_chan():
-    """frame_ids có thể chứa None (giai đoạn chưa chọn frame) — phải chặn xuất,
-    không được coi None như một frame hợp lệ."""
+def test_trake_trong_o_cuoi_van_nop_duoc():
+    for ids in ([10, None, None], [10, 20, None], [10]):
+        assert not validate.blocking(validate.validate("trake", {"video_id": "V1", "frame_ids": ids}, n_stages=3))
+
+
+def test_trake_trong_o_giua_bi_chan():
     issues = validate.validate("trake", {"video_id": "V1", "frame_ids": [10, None, 30]}, n_stages=3)
-    assert any("am hoac rong" in str(i) for i in validate.blocking(issues))
+    assert any("o giua chuoi" in str(i) for i in validate.blocking(issues))
+
+
+def test_trake_toan_slot_trong_bi_chan():
+    issues = validate.validate("trake", {"video_id": "V1", "frame_ids": [None, None, None]}, n_stages=3)
+    assert any("chua chon giai doan nao" in str(i) for i in validate.blocking(issues))
+
+
+def test_trim_tail_chi_cat_duoi():
+    assert validate.trim_tail([10, None, None]) == [10]
+    assert validate.trim_tail([None, 20]) == [None, 20]
 
 
 def test_trake_dung_lai_mot_frame_chi_canh_bao():

@@ -17,7 +17,6 @@ class MongoStore:
         self.videos = self.db["videos"]
         self.baskets = self.client[settings.BASKET_DB]["baskets"]
         # Round1Store dùng riêng — nộp bài vòng sơ tuyển, tách khỏi giỏ DRES.
-        self.round1 = self.client[settings.BASKET_DB]["round1_submissions"]
         # VerdictsStore — phán quyết DRES (CORRECT/WRONG/...) mỗi lần nộp,
         # xem submission/verdicts.py.
         self.verdicts = self.client[settings.BASKET_DB]["dres_verdicts"]

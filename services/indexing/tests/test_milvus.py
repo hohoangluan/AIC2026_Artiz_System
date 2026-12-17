@@ -16,4 +16,5 @@ def test_create_collections(mv):
 
 @pytest.mark.integration
 def test_collection_dims():
-    assert COLLECTIONS == {"siglip2": 1152}
+    assert COLLECTIONS["beit3"] == 1024
+    assert COLLECTIONS["siglip2"] == 1152

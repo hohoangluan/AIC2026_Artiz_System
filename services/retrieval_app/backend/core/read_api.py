@@ -1,4 +1,4 @@
-"""Client REST cho AIC2026 Read API (services/indexing/api/main.py).
+"""Client REST cho AIC2026 Read API (services/indexing, xem services/indexing/api/main.py).
 
 Wrapper HTTP quanh CÙNG MỘT Milvus mà backend này cũng nối trực tiếp
 (milvus-standalone, cổng host 19531 — trùng `MILVUS_URI` ở đây, xem
