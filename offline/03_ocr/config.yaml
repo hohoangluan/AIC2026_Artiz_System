@@ -1,14 +1,12 @@
-paddle:
-  # run.sh always passes --input pointing at
-  # ../../offline/02_keyframe_extraction/benchmark/<PIPELINE> -- this is only the
-  # fallback for calling run_ocr.py directly without the wrapper script.
-  input_dir: "../../offline/02_keyframe_extraction/benchmark_batch1_v2/pipeline_g"
-  # VietOCR result (every non-empty box, no confidence filter, see
-  # ocr/paddle_engine.py) -- this is what stage 2 corrects.
-  output_file: "./output/output_vietocr.json"
-  # Paddle's own recognizer output, untouched by the fallback above -- kept
-  # only for comparing the two recognizers, not consumed by stage 2.
-  output_file_paddle_origin: "./output/output_paddle_origin.json"
+# OCR Pipeline Configuration -- DeepSolo detection + PARSeq-VN recognition
+# (see README.md). Runs inside the ocr-deepsolo-parseq image via run.sh
+# (single) or run_shards.sh (worker pool); both forward CLI flags.
+# -----------------------------------------------------------------------------
+
+ocr:
+  # Fallback for calling run_ocr.py directly without a wrapper script.
+  input_dir: "../../output/batch1/layer_2/keyframes/pipeline_g"
+  output_file: "./output/output_ocr.json"
 
   # 0 = no limit (process every frame found in input_dir)
   limit: 0
@@ -23,13 +21,11 @@ paddle:
   # in frame_skip.py) and re-validated for the source in use.
   preprocess: false
 
-  ocr:
-    lang: "vi"
-    # PP-OCRv6 ignores `lang` entirely (en/vi byte-identical) and its marks
-    # are often wrong (see paddleocr-vietnamese-charset-gap memory) -- kept
-    # as-is, no ascii-stripping workaround; stage 2 restores correct marks
-    # from the image regardless.
-    ocr_version: null   # omit for paddleocr's current default (PP-OCRv6 as of 3.7.0)
-    # Measured to NOT fix word-merging ("TINCHINH"-type errors) -- kept only
-    # as an escape hatch, do not set without re-testing (see memory).
-    unclip_ratio: null
+  # Frame-skip: only blur remains (blank + near-duplicate similarity skip
+  # removed -- see ocr/frame_skip.py docstring for why). Set to 0 to disable.
+  skip:
+    blur_threshold: 50.0             # Laplacian variance below this = skip as blurry
+
+  # DeepSolo detector settings.
+  det_threshold: 0.15
+  min_size: 1080

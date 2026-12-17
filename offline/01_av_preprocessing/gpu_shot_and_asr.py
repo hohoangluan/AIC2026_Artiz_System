@@ -3,10 +3,12 @@ import gc
 import json
 import os
 import subprocess
-import sys
+import tempfile
+import wave
 from typing import List, Optional
 
 import cv2
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -102,23 +104,22 @@ def _drop_video_ids(jsonl_path: str, video_ids: set, key: str = "video_id") -> N
             _write_lines_atomic(marker, [v for v in (x.strip() for x in f) if v and v not in video_ids])
 
 
-def _get_device() -> torch.device:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type != "cuda":
-        print(
-            "[CẢNH BÁO] Không thấy GPU trong container. Kiểm tra lại "
-            "`docker run --gpus all ...` và driver NVIDIA trên host.",
-            file=sys.stderr,
-        )
-    return device
+def has_audio(video_path: str) -> bool:
+    """Video không có luồng audio thì ffmpeg -vn báo "Output file does not contain any stream"."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+         "-of", "csv=p=0", video_path],
+        capture_output=True, text=True,
+    )
+    return bool(result.stdout.strip())
 
 
 def extract_audio_to_wav(video_path: str, wav_path: str) -> None:
     """Tách audio từ video sang wav mono 16kHz bằng ffmpeg.
 
-    Bắt buộc phải qua bước này trước khi đưa vào ASR pipeline: một số bản
-    `transformers` không tự nhận diện được container video (.mp4/.mkv), chỉ
-    đọc được các định dạng audio thuần (wav/flac/mp3) qua backend `soundfile`.
+    Bắt buộc phải qua bước này trước khi đưa vào ASR pipeline: thư viện đọc
+    audio không tự nhận diện được container video (.mp4/.mkv), chỉ đọc được
+    các định dạng audio thuần (wav/flac/mp3).
     """
     cmd = [
         "ffmpeg", "-y", "-i", video_path,
@@ -236,19 +237,86 @@ def run_shot_detection(
 
 
 # --------------------------------------------------------------------------- #
-# Layer 1b: PhoWhisper - ASR
+# Layer 1b: ChunkFormer - ASR
 # --------------------------------------------------------------------------- #
+
+def _build_entries(video_id, speech_segments, results):
+    entries = []
+    for seg_idx, (seg, result) in enumerate(zip(speech_segments, results)):
+        text = result["text"].strip()
+        if not text:
+            continue
+        entries.append({
+            "video_id": video_id,
+            "seg_id": f"{video_id}_{seg_idx:06d}",
+            "start_ms": int(round(seg["start"] * 1000)),
+            "end_ms": int(round(seg["end"] * 1000)),
+            "text": text,
+            "confidence": float(result.get("confidence", 0.0)),
+        })
+    return entries
+
+
+def _load_chunkformer_model(model_name):
+    from chunkformer import ChunkFormerModel
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    model = ChunkFormerModel.from_pretrained(model_name).to(device)
+    model.eval()
+    return model
+
+
+def _chunkformer_text(result):
+    if isinstance(result, str):
+        return result.strip()
+    if isinstance(result, dict):
+        return str(result.get("text", "")).strip()
+    return " ".join(_chunkformer_text(item) for item in result).strip()
+
+
+def _build_chunkformer(model_name):
+    model = _load_chunkformer_model(model_name)
+    print(f"Model {model_name} đã load.")
+
+    def recognize(chunks, batch_size):
+        results = []
+        for chunk in chunks:
+            # ChunkFormer nhận đường dẫn file, không nhận mảng -> WAV tạm trên
+            # /dev/shm (RAM) vì out_dir nằm trên NFS.
+            handle = tempfile.NamedTemporaryFile(
+                suffix=".wav", delete=False,
+                dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+            handle.close()
+            try:
+                pcm = (np.clip(chunk["array"], -1.0, 1.0) * 32767.0).astype("<i2")
+                with wave.open(handle.name, "wb") as wav_out:
+                    wav_out.setnchannels(1)
+                    wav_out.setsampwidth(2)
+                    wav_out.setframerate(chunk["sampling_rate"])
+                    wav_out.writeframes(pcm.tobytes())
+                with torch.inference_mode():
+                    raw = model.endless_decode(
+                        audio_path=handle.name, chunk_size=64,
+                        left_context_size=128, right_context_size=128,
+                        total_batch_duration=1800, return_timestamps=False)
+                    text = _chunkformer_text(raw)
+                results.append({"text": text.strip(), "confidence": 0.0})
+            finally:
+                if os.path.exists(handle.name):
+                    os.remove(handle.name)
+        return results
+
+    return recognize
+
 
 def run_asr(
     video_paths: List[str],
     output_jsonl_path: str,
-    model_name: str = "vinai/PhoWhisper-large",
+    model_name: str = "khanhld/chunkformer-ctc-large-vie",
     tmp_dir: Optional[str] = None,
     vad_threshold: float = VAD_THRESHOLD,
     vad_max_speech_duration_s: float = VAD_MAX_SPEECH_DURATION_S,
     vad_min_silence_duration_ms: int = VAD_MIN_SILENCE_DURATION_MS,
     vad_speech_pad_ms: int = VAD_SPEECH_PAD_MS,
-    asr_batch_size: int = 8,
     claims_dir: Optional[str] = None,
     force: bool = False,
 ) -> str:
@@ -256,7 +324,7 @@ def run_asr(
     Input:
         video_paths: danh sách ĐƯỜNG DẪN ĐẦY ĐỦ tới các file video (có audio).
         output_jsonl_path: nơi ghi kết quả (append + resumable).
-        model_name: cho phép đổi sang PhoWhisper-medium/small nếu VRAM hạn chế.
+        model_name: model ChunkFormer CTC tiếng Việt; chỉ cần đổi khi thử model khác.
         tmp_dir: thư mục lưu file .wav tạm (mặc định: cùng thư mục output).
         vad_*: tham số Silero VAD (xem hằng VAD_* ở đầu file để biết ý nghĩa).
 
@@ -266,23 +334,13 @@ def run_asr(
         (mỗi dòng ứng với 1 đoạn tiếng nói do Silero VAD phát hiện, không phải 1 chunk cố định)
     """
     from silero_vad import load_silero_vad, read_audio, get_speech_timestamps  # noqa: E501
-    from transformers import pipeline  # import trễ để tránh load torch nếu --skip_asr
 
-    print(f"=== Layer 1: PhoWhisper ASR ({model_name}) + Silero VAD ===")
-    device = _get_device()
-    dtype = torch.float16 if device.type == "cuda" else torch.float32
-    pipe_device = 0 if device.type == "cuda" else -1
+    print(f"=== Layer 1: ASR {model_name} + Silero VAD ===")
 
     vad_model = load_silero_vad()
     print("Model Silero VAD đã load.")
 
-    asr_pipeline = pipeline(
-        "automatic-speech-recognition",
-        model=model_name,
-        device=pipe_device,
-        torch_dtype=dtype,
-    )
-    print(f"Model {model_name} đã load.")
+    asr_pipeline = _build_chunkformer(model_name)
 
     out_dir = os.path.dirname(output_jsonl_path) or "."
     os.makedirs(out_dir, exist_ok=True)
@@ -298,11 +356,18 @@ def run_asr(
 
     total_segments_written = 0
 
-    for video_path in tqdm(video_paths, desc="PhoWhisper"):
+    for video_path in tqdm(video_paths, desc="ASR chunkformer"):
         video_file = os.path.basename(video_path)
         video_id = os.path.splitext(video_file)[0]
 
         if video_id in done_video_ids or not _claim(claims_dir, video_id):
+            continue
+
+        # Đánh dấu xong với 0 segment: không làm vậy thì video này bị coi là chưa xong mãi,
+        # tiến độ ASR không bao giờ đủ và bước merge chờ vô hạn.
+        if not has_audio(video_path):
+            print(f"  {video_file}: không có audio, bỏ qua ASR")
+            _append_video(output_jsonl_path, [], video_id)
             continue
 
         print(f"  Đang transcribe {video_file}...")
@@ -348,37 +413,15 @@ def run_asr(
             }
             for s in speech_segments
         ]
-        results = []
-        # GPU dùng chung: co-tenant có thể chiếm chỗ giữa chừng. Batch 1 luôn vừa,
-        # và cho kết quả y hệt batch lớn nên hạ xuống là an toàn, không mất chất lượng.
-        for batch in (asr_batch_size, 1) if asr_batch_size > 1 else (1,):
-            try:
-                with torch.inference_mode():
-                    results = asr_pipeline(chunks, batch_size=batch) if chunks else []
-                break
-            except torch.cuda.OutOfMemoryError as e:
-                print(f"  [OOM] batch={batch} trên {video_file}: {e}")
-                torch.cuda.empty_cache()
-            except Exception as e:
-                print(f"  [ERROR] PhoWhisper lỗi trên {video_file}: {e}")
-                break
-        else:
+        try:
+            results = asr_pipeline(chunks) if chunks else []
+        except Exception as e:
+            print(f"  [ERROR] ASR lỗi trên {video_file}: {e}")
             continue
         if not results and chunks:
             continue
 
-        entries = []
-        for seg_idx, (seg, result) in enumerate(zip(speech_segments, results)):
-            text = result["text"].strip()
-            if not text:
-                continue
-            entries.append({
-                "video_id": video_id,
-                "seg_id": f"{video_id}_{seg_idx:06d}",
-                "start_ms": int(round(seg["start"] * 1000)),
-                "end_ms": int(round(seg["end"] * 1000)),
-                "text": text,
-            })
+        entries = _build_entries(video_id, speech_segments, results)
 
         _append_video(output_jsonl_path, entries, video_id)
         total_segments_written += len(entries)
@@ -403,7 +446,7 @@ def run_asr(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Layer 1 (GPU): TransNetV2 shot detection + PhoWhisper ASR."
+        description="Layer 1 (GPU): TransNetV2 shot detection + ChunkFormer ASR."
     )
     parser.add_argument("--input_dir", required=True, help="Thư mục chứa video đầu vào.")
     parser.add_argument("--output_dir", required=True, help="Thư mục ghi shots.jsonl / whisper.jsonl.")
@@ -412,8 +455,8 @@ def main():
         help="Danh sách tên file video cụ thể, phân cách bằng dấu phẩy. "
              "Để trống sẽ xử lý toàn bộ video trong --input_dir.",
     )
-    parser.add_argument("--model_name", default="vinai/PhoWhisper-large",
-                         help="Đổi sang vinai/PhoWhisper-medium nếu VRAM hạn chế.")
+    parser.add_argument("--model_name", default="khanhld/chunkformer-ctc-large-vie",
+                        help="Model ChunkFormer CTC cho tiếng Việt.")
     parser.add_argument("--shot_threshold", type=float, default=0.5,
                          help="Ngưỡng quyết định ranh giới shot của TransNetV2 (mặc định 0.5).")
     parser.add_argument("--vad_threshold", type=float, default=VAD_THRESHOLD,
@@ -424,12 +467,10 @@ def main():
                          help=f"Khoảng lặng tối thiểu để tách 2 đoạn, ms (mặc định {VAD_MIN_SILENCE_DURATION_MS}).")
     parser.add_argument("--vad_speech_pad_ms", type=int, default=VAD_SPEECH_PAD_MS,
                          help=f"Đệm 2 đầu mỗi đoạn VAD, ms (mặc định {VAD_SPEECH_PAD_MS}).")
-    parser.add_argument("--asr_batch_size", type=int, default=8,
-                        help="Số segment PhoWhisper chạy cùng lúc. Giảm xuống nếu GPU chung đang bận.")
     parser.add_argument("--claims_dir", default=None,
                         help="Thư mục claim dùng chung khi chạy nhiều shard song song.")
     parser.add_argument("--skip_shots", action="store_true", help="Bỏ qua bước TransNetV2.")
-    parser.add_argument("--skip_asr", action="store_true", help="Bỏ qua bước PhoWhisper.")
+    parser.add_argument("--skip_asr", action="store_true", help="Bỏ qua bước ASR.")
     parser.add_argument("--force", action="store_true",
                          help="Bỏ qua resume: xử lý lại các video đang chọn (xóa dòng cũ của chúng "
                               "trong file output trước khi ghi), không đụng video khác.")
@@ -462,7 +503,6 @@ def main():
             vad_max_speech_duration_s=args.vad_max_speech_duration_s,
             vad_min_silence_duration_ms=args.vad_min_silence_duration_ms,
             vad_speech_pad_ms=args.vad_speech_pad_ms,
-            asr_batch_size=args.asr_batch_size,
             claims_dir=args.claims_dir,
             force=args.force,
         )

@@ -2,37 +2,40 @@
 # run.sh — chạy Keyframe Extractor bằng Docker (mặc định) hoặc trực tiếp host.
 #
 # Input thật lấy từ project root (chung với Layer 1):
-#   video   : $PROJECT_ROOT/dataset/video
-#   shots   : $PROJECT_ROOT/offline/01_av_preprocessing/shots.jsonl (1 file gộp mọi video)
+#   video   : $VIDEO_DIR (../paths.sh)
+#   shots   : output/<batch>/layer_1/shots.jsonl (1 file gộp mọi video)
 # Layer 2 (runner.py) đòi 1 file shots/video, nên script tự tách shots.jsonl
-# theo video_id ra dataset/shots/<video_id>.jsonl trước khi gọi cli.py.
+# theo video_id ra output/<batch>/layer_2/shots_split/<video_id>.jsonl trước khi gọi cli.py.
 #
 # Dùng:
 #   ./run.sh                         # pipeline_g, Docker
-#   ./run.sh pipeline_g --device cuda # truyền thêm flag CLI tuỳ ý
+#   ./run.sh all                     # chạy cả G và H
+#   ./run.sh pipeline_h --device cpu # truyền thêm flag CLI tuỳ ý
 #   MODE=host ./run.sh pipeline_g    # chạy python3 cli.py thẳng, không Docker
 #
 # Đổi dataset bằng env, phải là ĐƯỜNG DẪN TUYỆT ĐỐI vì chúng được docker mount
-# (run_shards_batch1.sh dùng cách này):
-#   VIDEO_DIR, SHOTS_SRC, SHOTS_SPLIT_DIR, OUTPUT_DIR
+# (run_shards.sh dùng cách này):
+#   VIDEO_DIR, SHOTS_SRC, SHOTS_SPLIT_DIR, OUTPUT_DIR, GT_DIR
 #
 # Mọi tham số sau tên pipeline được chuyển thẳng cho cli.py.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+source "$SCRIPT_DIR/../paths.sh"
 cd "$SCRIPT_DIR"
 
 PIPELINE="${1:-pipeline_g}"; shift || true
 MODE="${MODE:-docker}"          # docker | host
 IMAGE="${IMAGE:-ai26-layer2}"
 
-# Mặc định = batch2 (video prefix K). run_shards_batch1.sh override cả 4 biến này
-# để trỏ sang dataset_batch1 mà không phải nhân bản script.
-VIDEO_DIR_HOST="${VIDEO_DIR:-$PROJECT_ROOT/dataset/video}"
-SHOTS_SRC="${SHOTS_SRC:-$PROJECT_ROOT/offline/01_av_preprocessing/shots.jsonl}"
-SHOTS_SPLIT_DIR="${SHOTS_SPLIT_DIR:-$SCRIPT_DIR/dataset/shots}"
-KEYFRAME_OUT_HOST="${OUTPUT_DIR:-$SCRIPT_DIR/benchmark}"
+# weight 1.5GB vượt 100MB/file nên không nằm trong git -- tải lúc thiếu (sha256 kiểm tra)
+[[ -f checkpoint/beit-3/beit3_large_patch16_224.pth ]] || ./download_weights.sh
+
+VIDEO_DIR_HOST="$VIDEO_DIR"
+GT_DIR_HOST="${GT_DIR:-$DATA_ROOT/dataset/gt_keyframes}"
+SHOTS_SRC="${SHOTS_SRC:-$OUT/layer_1/shots.jsonl}"
+SHOTS_SPLIT_DIR="${SHOTS_SPLIT_DIR:-$OUT/layer_2/shots_split}"
+KEYFRAME_OUT_HOST="${OUTPUT_DIR:-$OUT/layer_2/keyframes}"
 
 if [[ ! -d "$SHOTS_SPLIT_DIR" ]]; then
   rm -rf "$SHOTS_SPLIT_DIR" 2>/dev/null || true
@@ -42,6 +45,14 @@ if [[ ! -d "$KEYFRAME_OUT_HOST/$PIPELINE" ]]; then
   rm -rf "$KEYFRAME_OUT_HOST/$PIPELINE" 2>/dev/null || true
   mkdir -p "$KEYFRAME_OUT_HOST/$PIPELINE"
 fi
+
+HAS_GT_DIR=0
+for arg in "$@"; do
+  if [[ "$arg" == "--gt_dir="* ]] || [[ "$arg" == "--gt_dir" ]]; then
+    HAS_GT_DIR=1
+    break
+  fi
+done
 
 if [[ -f "$SHOTS_SRC" ]]; then
   python3 - "$SHOTS_SRC" "$SHOTS_SPLIT_DIR" <<'PYEOF'
@@ -63,16 +74,31 @@ else
   echo "[run.sh] WARNING: Không thấy $SHOTS_SRC — Layer 2 sẽ tự chunk video (không dùng shot thật)."
 fi
 
+EXTRA_ARGS=()
+if [[ $HAS_GT_DIR -eq 0 && -d "$GT_DIR_HOST" ]]; then
+  if [[ "$MODE" == "host" ]]; then
+    EXTRA_ARGS+=(--gt_dir "$GT_DIR_HOST")
+  else
+    EXTRA_ARGS+=(--gt_dir "dataset/gt_keyframes")
+  fi
+fi
+
 if [[ "$MODE" == "host" ]]; then
-  exec python3 extract_keyframes.py --pipeline "$PIPELINE" \
+  exec python3 cli.py --pipeline "$PIPELINE" \
     --video_dir "$VIDEO_DIR_HOST" \
     --shots_dir "$SHOTS_SPLIT_DIR" \
     --output_dir "$KEYFRAME_OUT_HOST" \
+    "${EXTRA_ARGS[@]}" \
     "$@"
 fi
 
 echo "[run.sh] Build image $IMAGE..."
-docker build -t "$IMAGE" "$SCRIPT_DIR"
+[[ -n "${SKIP_BUILD:-}" ]] || docker build -t "$IMAGE" "$SCRIPT_DIR"
+
+GT_VOL_MOUNT=()
+if [[ -d "$GT_DIR_HOST" ]]; then
+  GT_VOL_MOUNT=(-v "$GT_DIR_HOST:/app/dataset/gt_keyframes:ro")
+fi
 
 # Máy dùng chung 8 GPU: ghim đúng 1 GPU thay vì --gpus all.
 MIN_FREE_MB="${MIN_FREE_MB:-4000}"

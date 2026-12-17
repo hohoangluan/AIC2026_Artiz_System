@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "keyframe-pipeline"
 version = "0.1.0"
-description = "Offline SigLIP2 image embeddings for keyframe datasets"
+description = "SigLIP embeddings for keyframe datasets"
 requires-python = ">=3.10"
 dependencies = [
     # numpy<2 và torch>=2.1 để khớp base image pytorch:2.1.2-cuda11.8 (numpy 1.26,
@@ -18,19 +18,8 @@ dependencies = [
     "transformers>=4.40,<4.47",
 ]
 
-[project.optional-dependencies]
-test = ["pytest>=8"]
-
 [project.scripts]
 keyframe-pipeline = "keyframe_pipeline.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["keyframe_pipeline*"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-q"
-markers = [
-    "integration: requires external models or services",
-    "slow: long-running inference test",
-]

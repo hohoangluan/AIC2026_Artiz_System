@@ -14,13 +14,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Đổi hiếm trước, đổi thường xuyên sau -> sửa src/ không phải copy lại checkpoint 1.4GB
 COPY checkpoint/ checkpoint/
-COPY unilm/ unilm/
+COPY beit3_src/ beit3_src/
 COPY configs/ configs/
-COPY extract_keyframes.py .
+COPY cli.py .
 COPY README.md .
 COPY src/ src/
 
 VOLUME ["/app/dataset", "/app/benchmark"]
 
-ENTRYPOINT ["python", "extract_keyframes.py"]
+ENTRYPOINT ["python", "cli.py"]
 CMD ["--help"]

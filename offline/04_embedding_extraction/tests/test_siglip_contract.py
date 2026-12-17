@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from keyframe_pipeline import siglip
 from keyframe_pipeline.__main__ import build_parser
 from keyframe_pipeline.exceptions import OutputAlreadyExistsError
 from keyframe_pipeline.io import load_siglip_result
@@ -23,6 +24,11 @@ class FakeSiglipBackend:
         return rows
 
 
+@pytest.fixture(autouse=True)
+def fake_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(siglip, "TransformersSiglipBackend", lambda **_: FakeSiglipBackend())
+
+
 def _image(path: Path) -> None:
     Image.new("RGB", (2, 2), "white").save(path)
 
@@ -35,7 +41,7 @@ def test_siglip_serializes_normalized_embeddings_in_discovery_order(tmp_path: Pa
     _image(frames / "frame_1.jpg")
 
     result = extract_siglip_from_dir(
-        frames, backend=FakeSiglipBackend(), output_dir=tmp_path / "artifacts"
+        frames, output_dir=tmp_path / "artifacts"
     )
     loaded = load_siglip_result(result.embedding_path, result.ids_path)
 
@@ -53,11 +59,11 @@ def test_siglip_refuses_existing_artifacts_without_overwrite(tmp_path: Path) -> 
     _image(frames / "frame_1.jpg")
     output_dir = tmp_path / "artifacts"
 
-    extract_siglip_from_dir(frames, backend=FakeSiglipBackend(), output_dir=output_dir)
+    extract_siglip_from_dir(frames, output_dir=output_dir)
     with pytest.raises(OutputAlreadyExistsError):
-        extract_siglip_from_dir(frames, backend=FakeSiglipBackend(), output_dir=output_dir)
+        extract_siglip_from_dir(frames, output_dir=output_dir)
     assert extract_siglip_from_dir(
-        frames, backend=FakeSiglipBackend(), output_dir=output_dir, overwrite=True
+        frames, output_dir=output_dir, overwrite=True
     ).embedding_path.exists()
 
 

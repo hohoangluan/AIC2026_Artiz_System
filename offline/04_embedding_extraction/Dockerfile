@@ -1,5 +1,5 @@
-# Layer 4 (GPU): SigLIP2 image embedding for Layer 2 keyframes.
-# Base image dùng CUDA 11.8 để chạy SigLIP2 trên GPU.
+# Layer 3 (GPU): Image Embedding — SigLIP qua package keyframe_pipeline.
+# Base: PyTorch GPU image, CUDA 11.8.
 FROM pytorch/pytorch:2.1.2-cuda11.8-cudnn8-runtime
 
 ENV DEBIAN_FRONTEND=noninteractive

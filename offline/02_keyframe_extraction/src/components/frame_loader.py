@@ -3,17 +3,20 @@ frame_loader.py — Đọc frame từ video hoặc thư mục ảnh.
 
 Hỗ trợ hai chế độ theo spec KEYFRAME_EXTRACTING.md:
   Mode 1 — Standard: đọc frame từ [start_frame, end_frame] của video .mp4
-  Mode 2 — Experimental: đọc từ thư mục chứa ảnh frame (frame0001.jpg, ...)
+  Mode 2 — Experimental: đọc keyframe BTC cắt sẵn trong thư mục webp.
 
 Trả về list (frame_idx, numpy_array BGR).
 """
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+
 import cv2
 import numpy as np
 from pathlib import Path
-from typing import Iterator, List, Tuple
+from typing import List, Tuple
 
 
 # Type alias: (frame_index_absolute, BGR_image)
@@ -27,6 +30,8 @@ class VideoFrameLoader:
     Sử dụng OpenCV VideoCapture. Hiệu quả nhất khi đọc tuần tự,
     nhưng cũng hỗ trợ random access qua cv2.CAP_PROP_POS_FRAMES.
     """
+
+    frame_step = 1
 
     def __init__(self, video_path: Path):
         """
@@ -54,13 +59,6 @@ class VideoFrameLoader:
         if self._cap is None:
             raise RuntimeError("VideoCapture chưa được mở. Gọi open() trước.")
         return self._cap.get(cv2.CAP_PROP_FPS) or 25.0
-
-    @property
-    def total_frames(self) -> int:
-        """Tổng số frame trong video."""
-        if self._cap is None:
-            raise RuntimeError("VideoCapture chưa được mở. Gọi open() trước.")
-        return int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     def read_range(
         self,
@@ -97,29 +95,6 @@ class VideoFrameLoader:
 
         return frames
 
-    def read_indices(self, indices: List[int]) -> List[FrameTuple]:
-        """
-        Đọc các frame tại danh sách chỉ số cụ thể (random access).
-        Dùng sau DAKE để đọc đúng candidate frames.
-
-        Args:
-            indices : Danh sách frame index (tuyệt đối, đã sort tăng dần).
-
-        Returns:
-            List các (frame_idx, BGR image).
-        """
-        if self._cap is None:
-            raise RuntimeError("Gọi open() trước khi đọc frame.")
-
-        frames: List[FrameTuple] = []
-        for idx in sorted(indices):
-            self._cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, frame = self._cap.read()
-            if ret:
-                frames.append((idx, frame))
-
-        return frames
-
     def __enter__(self) -> "VideoFrameLoader":
         self.open()
         return self
@@ -128,36 +103,47 @@ class VideoFrameLoader:
         self.close()
 
 
-class ImageDirFrameLoader:
+class KeyframeDirLoader:
     """
-    Đọc frame từ thư mục chứa ảnh (Mode 2 — Experimental).
-
-    Hỗ trợ tên file dạng: frame0001.jpg, frame_0001.jpg, 0001.jpg, ...
-    Sắp xếp theo thứ tự tên file (alphabetical → numeric nếu đặt tên đúng).
+    Đọc keyframe BTC cắt sẵn (kf_batch2/<video_id>/frame_XXX.webp + metadata.json) thay
+    cho video: cùng interface VideoFrameLoader nhưng frame_idx lấy từ trường "id" nên
+    chỉ trả về các frame BTC đã cắt (cách nhau >= 5 frame).
     """
 
-    def __init__(self, frame_dir: Path):
-        """
-        Args:
-            frame_dir : Thư mục chứa ảnh frame (.jpg, .png).
-        """
-        self.frame_dir = Path(frame_dir)
+    # BTC cắt tối thiểu mỗi 5 frame: knob tính theo "mỗi N frame lấy mẫu" phải chia cho số này.
+    frame_step = 5
 
-    def read_all(self) -> List[FrameTuple]:
-        """
-        Đọc tất cả ảnh trong thư mục theo thứ tự tên file.
+    def __init__(self, video_dir: Path):
+        self.video_dir = Path(video_dir)
+        # Không phải thư mục video nào BTC cũng kèm metadata.json riêng; file gộp ở gốc
+        # (~150 MB) thì luôn đủ nhưng nạp chậm nên chỉ dùng khi thiếu.
+        own = self.video_dir / "metadata.json"
+        meta = json.loads((own if own.exists() else self.video_dir.parent / "metadata.json").read_text(encoding="utf-8"))
+        frames = meta[self.video_dir.name]
+        self._files = {f["id"]: name for name, f in frames.items()}
+        self.fps = next(iter(frames.values()))["fps"]
 
-        Returns:
-            List các (frame_idx, BGR image) với frame_idx là thứ tự 0-based.
-        """
-        extensions = {".jpg", ".jpeg", ".png"}
-        files = sorted(
-            [f for f in self.frame_dir.iterdir() if f.suffix.lower() in extensions]
-        )
-        frames: List[FrameTuple] = []
-        for i, f in enumerate(files):
-            img = cv2.imread(str(f))
-            if img is not None:
-                frames.append((i, img))
+    def read_range(self, start_frame: int, end_frame: int) -> List[FrameTuple]:
+        indices = sorted(i for i in self._files if start_frame <= i <= end_frame)
+        return [
+            (idx, img)
+            for idx, img in zip(indices, self._decode.map(lambda i: cv2.imdecode(
+                np.frombuffer(self._blobs[i].result(), np.uint8), cv2.IMREAD_COLOR), indices))
+            if img is not None
+        ]
 
-        return frames
+    def __enter__(self) -> "KeyframeDirLoader":
+        # NAS nghẽn ở độ trễ (~6 file/s tuần tự, 128 luồng ~60 file/s): đặt đọc CẢ video
+        # ngay từ đầu để I/O chạy chồng lên phần tính của các cửa sổ trước. Chỉ giữ bytes
+        # nén (~450 MB/video), decode lúc cần.
+        self._io = ThreadPoolExecutor(128)
+        self._decode = ThreadPoolExecutor(4)
+        self._blobs = {
+            i: self._io.submit((self.video_dir / f"{name}.webp").read_bytes)
+            for i, name in sorted(self._files.items())
+        }
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._io.shutdown(cancel_futures=True)
+        self._decode.shutdown()

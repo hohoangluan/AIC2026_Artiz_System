@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 DEFAULT_SIGLIP_MODEL_ID = "google/siglip2-so400m-patch14-384"
 SIGLIP_EMBEDDING_DIM = 1152
 # Keyframe nằm trên NFS: decode tốn 160 ms/ảnh vì chờ IO, GPU chỉ chiếm 7% thời gian.

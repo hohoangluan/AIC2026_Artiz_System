@@ -1,17 +1,11 @@
 """
-frame_skip.py -- cheap CPU preprocessing, ported from an earlier local
-Paddle+VietOCR pipeline's engine.py + preprocessor.py (retired, see memory
-ocr_v2-package-refactor)
+frame_skip.py -- cheap CPU pre-filters.
 
-All frame-skip heuristics (blank, blur, near-duplicate pHash) were removed:
-blank/blur skip harm was never measured before being enabled, and the
-similarity (pHash) skip measurably corrupted OCR at scale (see memory) --
-pHash on the WHOLE frame is dominated by static background (banner/photo)
-even when the on-screen text changes, and because the chain only compares
-each frame to the ONE before it, a single false match propagates a stale
-OCR result forward indefinitely (batch1: 1,028 shots, ~22% of frames
-affected, one chain 85 frames long). Every frame is now OCR'd. Only the
-CLAHE/news-band preprocessing remains.
+Only the blur check remains: blank/near-duplicate skips were dropped because
+whole-frame pHash is dominated by static background (banner/photo) — when the
+on-screen text changes it still matches, and each frame is only compared to
+the ONE before it, so one false match propagates a stale OCR result forward
+(batch1: 1,028 shots affected, one chain 85 frames long).
 """
 
 from __future__ import annotations
@@ -20,8 +14,15 @@ import cv2
 import numpy as np
 
 
-def read_frame(image_path: str) -> np.ndarray | None:
-    return cv2.imread(image_path)
+def read_frame(image_path: str) -> tuple[np.ndarray, np.ndarray] | None:
+    bgr = cv2.imread(image_path)
+    if bgr is None:
+        return None
+    return bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+
+def is_blurry(gray: np.ndarray, blur_threshold: float = 50.0) -> bool:
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var()) < blur_threshold
 
 
 def apply_clahe(bgr: np.ndarray, clip_limit: float = 2.0, tile_size: int = 8) -> np.ndarray:

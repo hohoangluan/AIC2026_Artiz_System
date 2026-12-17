@@ -139,5 +139,3 @@ def load_siglip_result(
     )
     validate_siglip_result(result)
     return result
-
-

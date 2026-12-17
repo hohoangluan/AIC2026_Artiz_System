@@ -31,6 +31,7 @@ from src.core.models import ShotRecord, ShotKeyframes, PipelineStatistics
 from src.core.metrics import (
     compute_diversity_score,
     compute_coverage_score,
+    evaluate_with_ground_truth,
 )
 
 
@@ -118,14 +119,20 @@ class KeyframeBenchmarkRunner:
         extractor: BaseKeyframeExtractor,
         video_paths: List[Path],
         shots_dir: Optional[Path],
+        gt_dir: Optional[Path] = None,
+        evaluate: bool = False,
+        eval_threshold: float = 0.85,
     ) -> None:
         """
         Chạy benchmark cho một extractor trên tất cả video.
 
         Args:
-            extractor      : Pipeline G extractor.
+            extractor      : Pipeline extractor (PipelineA/B/C/D).
             video_paths    : Danh sách đường dẫn video .mp4.
             shots_dir      : Thư mục chứa shot.jsonl của từng video (None = no-shot mode).
+            gt_dir         : Thư mục chứa Ground Truth keyframes.
+            evaluate       : Bật chế độ đánh giá GT.
+            eval_threshold : Ngưỡng cosine similarity τ cho GT matching (default 0.85).
         """
         print(f"\n{'='*60}")
         print(f"  Benchmarking: {extractor.name.upper()}")
@@ -168,8 +175,15 @@ class KeyframeBenchmarkRunner:
                     video_path=video_path,
                     shots_dir=shots_dir,
                     pipeline_out=pipeline_out,
+                    gt_dir=gt_dir,
+                    evaluate=evaluate,
+                    eval_threshold=eval_threshold,
                 )
             except Exception as exc:
+                # OOM là do GPU dùng chung bị job khác chiếm, không phải lỗi video: thoát để
+                # run.sh chọn GPU khác, thay vì đốt lượt thử (và bỏ vĩnh viễn) từng video.
+                if "out of memory" in str(exc):
+                    raise
                 n = _record_failure(pipeline_out, video_path.stem)
                 print(f"[Runner] LỖI {video_path.name} (lần {n}/{_MAX_VIDEO_RETRIES}): {type(exc).__name__}: {exc}")
                 continue
@@ -190,6 +204,9 @@ class KeyframeBenchmarkRunner:
         video_path: Path,
         shots_dir: Optional[Path],
         pipeline_out: Path,
+        gt_dir: Optional[Path] = None,
+        evaluate: bool = False,
+        eval_threshold: float = 0.85,
     ) -> Optional[PipelineStatistics]:
         """
         Xử lý một video: đọc shots, extract keyframes, lưu output, tính stats.
@@ -262,6 +279,34 @@ class KeyframeBenchmarkRunner:
         with open(video_out / "statistics.json", "w", encoding="utf-8") as f:
             json.dump(stats.__dict__, f, indent=4, ensure_ascii=False)
             
+        # Đánh giá Ground Truth (nếu bật --evaluate-keyframes)
+        if evaluate and gt_dir:
+            # Hỗ trợ cấu trúc gt_dir/Videos_L30/<video_stem>/ hoặc gt_dir/<video_stem>/
+            video_gt_dir = self._find_gt_dir(gt_dir, video_stem)
+            if video_gt_dir and video_gt_dir.exists():
+                print(f"[Runner] Evaluating GT from {video_gt_dir} (τ={eval_threshold}) ...")
+                result = self._evaluate_gt(video_out, video_gt_dir, eval_threshold)
+                stats.precision          = result.precision
+                stats.recall             = result.recall
+                stats.f1_score           = result.f1
+                stats.tp                 = result.tp
+                stats.fp                 = result.fp
+                stats.fn                 = result.fn
+                stats.avg_matched_similarity = result.avg_matched_sim
+                stats.eval_threshold     = eval_threshold
+                # Ghi đè lại statistics.json sau khi update
+                with open(video_out / "statistics.json", "w", encoding="utf-8") as f:
+                    json.dump(stats.__dict__, f, indent=4, ensure_ascii=False, default=str)
+                print(
+                    f"[Eval] {video_path.name}: "
+                    f"TP={result.tp}  FP={result.fp}  FN={result.fn}\n"
+                    f"       Precision={result.precision:.3f}  "
+                    f"Recall={result.recall:.3f}  F1={result.f1:.3f}\n"
+                    f"       AvgMatchedSim={result.avg_matched_sim:.3f}"
+                )
+            else:
+                print(f"[Runner] WARNING: GT dir not found for {video_stem} under {gt_dir}")
+
         print(
             f"[Runner] {video_path.name}: "
             f"{stats.total_keyframes} KFs, "
@@ -308,6 +353,10 @@ class KeyframeBenchmarkRunner:
         # Tìm file tồn tại đầu tiên
         shot_file = next((p for p in candidates if p.exists()), None)
 
+        # Thư mục keyframe BTC không chunk được (cv2 không mở được thư mục -> 1 chunk rỗng
+        # -> 0 keyframe mà vẫn ghi statistics.json như đã xong): thiếu shots là lỗi.
+        if shot_file is None and video_path.is_dir():
+            raise FileNotFoundError(f"Không có shots cho {video_stem} trong {shots_dir}")
         if shot_file is None:
             print(f"[Runner] No shots file found for {video_stem}. Chunking full video to prevent RAM OOM.")
             return self._chunk_video(video_stem, video_path)
@@ -354,8 +403,30 @@ class KeyframeBenchmarkRunner:
             ))
         return shots
 
+    def _find_gt_dir(self, gt_dir: Path, video_stem: str) -> Optional[Path]:
+        """
+        Tìm thư mục Ground Truth cho video theo cấu trúc mới.
+
+        Hỗ trợ cả hai cấu trúc:
+          1. gt_dir/<video_stem>/           (flat)
+          2. gt_dir/<subdir>/<video_stem>/  (nested, e.g. gt_dir/Videos_L30/L30_V001/)
+        """
+        # Flat lookup first
+        flat = gt_dir / video_stem
+        if flat.exists():
+            return flat
+        # Nested: search one level deep
+        for subdir in gt_dir.iterdir():
+            if subdir.is_dir():
+                nested = subdir / video_stem
+                if nested.exists():
+                    return nested
+        return None
+
     def _can_decode(self, video_path: Path) -> bool:
         """Đọc thử frame đầu để phát hiện sớm codec không hỗ trợ (vd AV1), tránh loop hết mọi shot rồi mới lộ ra rỗng."""
+        if video_path.is_dir():
+            return True
         cap = cv2.VideoCapture(str(video_path))
         ret, _ = cap.read()
         cap.release()
@@ -556,3 +627,91 @@ class KeyframeBenchmarkRunner:
                         writer.writeheader()
                         for stats in all_stats:
                             writer.writerow(stats.to_dict())
+
+    @staticmethod
+    def _encode_images_from_paths(
+        encoder,
+        image_paths: List[Path],
+        batch_size: int = 64,
+    ) -> np.ndarray:
+        """
+        Encode ảnh từ danh sách đường dẫn theo từng batch nhỏ.
+
+        Thay vì load toàn bộ ảnh vào RAM trước, method này đọc và xử lý
+        từng batch riêng biệt để tránh OOM khi có hàng trăm ảnh lớn.
+
+        Args:
+            encoder    : MobileNetEncoder đã load().
+            image_paths: Danh sách đường dẫn file ảnh.
+            batch_size : Số ảnh xử lý mỗi lần.
+
+        Returns:
+            numpy array shape (N, D) — embeddings đã L2-normalize.
+        """
+        all_embeddings: List[np.ndarray] = []
+        for batch_start in range(0, len(image_paths), batch_size):
+            batch_paths = image_paths[batch_start : batch_start + batch_size]
+            batch_frames = []
+            for local_idx, p in enumerate(batch_paths):
+                img = cv2.imread(str(p))
+                if img is not None:
+                    batch_frames.append((batch_start + local_idx, img))
+            if batch_frames:
+                _, emb = encoder.encode_batch(batch_frames)
+                all_embeddings.append(emb)
+        if not all_embeddings:
+            return np.empty((0, 960), dtype=np.float32)
+        return np.concatenate(all_embeddings, axis=0)
+
+    def _evaluate_gt(
+        self,
+        pred_dir: Path,
+        gt_dir: Path,
+        threshold: float = 0.85,
+    ):
+        """
+        Đánh giá Precision/Recall/F1 bằng one-to-one greedy matching.
+
+        Sử dụng MobileNetV3 để encode ảnh nhanh, sau đó áp dụng
+        thuật toán matching từ Layer_2_Testing.txt với ngưỡng τ.
+
+        Ảnh được đọc theo từng batch nhỏ (không load toàn bộ vào RAM)
+        để tránh OOM với video có nhiều keyframe.
+
+        Returns:
+            EvalResult dataclass.
+        """
+        from src.components.mobilenet_encoder import MobileNetEncoder
+        from src.core.metrics import EvalResult
+
+        # --- Collect predicted keyframe paths (exclude embedding .npy / .json files) ---
+        pred_paths = sorted(pred_dir.glob("*.jpg"))
+        # Filter out unreadable files
+        pred_paths = [p for p in pred_paths if p.stat().st_size > 0]
+
+        # --- Collect GT keyframe paths (.jpg or .png) ---
+        gt_paths: List[Path] = []
+        for ext in ("*.jpg", "*.png"):
+            gt_paths.extend(sorted(gt_dir.glob(ext)))
+        gt_paths = sorted(gt_paths)
+        gt_paths = [p for p in gt_paths if p.stat().st_size > 0]
+
+        if not pred_paths or not gt_paths:
+            print(
+                f"[Runner] Cannot evaluate: {len(pred_paths)} Pred, {len(gt_paths)} GT images found."
+            )
+            return EvalResult(
+                tp=0, fp=len(pred_paths), fn=len(gt_paths),
+            )
+
+        print(
+            f"[Runner] Encoding {len(pred_paths)} Pred + {len(gt_paths)} GT images "
+            f"(MobileNetV3, τ={threshold})..."
+        )
+        encoder = MobileNetEncoder(batch_size=32)
+        encoder.load()
+        pred_emb = self._encode_images_from_paths(encoder, pred_paths, batch_size=32)
+        gt_emb   = self._encode_images_from_paths(encoder, gt_paths,   batch_size=32)
+        encoder.unload()
+
+        return evaluate_with_ground_truth(pred_emb, gt_emb, threshold=threshold)

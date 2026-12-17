@@ -1,30 +1,30 @@
 class KeyframePipelineError(Exception):
-    """Base exception for public pipeline failures."""
+    """Base exception for all public pipeline failures."""
 
 
 class InvalidArgumentError(KeyframePipelineError):
-    pass
+    """A public argument is internally inconsistent or out of range."""
 
 
 class DatasetLayoutError(KeyframePipelineError):
-    pass
+    """The dataset directory layout is unsupported."""
 
 
 class InvalidKeyframeInputError(KeyframePipelineError):
-    pass
+    """A keyframe record or image is invalid."""
 
 
 class ModelConfigurationError(KeyframePipelineError):
-    pass
+    """A configured model/backend cannot satisfy the public contract."""
 
 
 class ModelInferenceError(KeyframePipelineError):
-    pass
+    """A model failed or returned an invalid response."""
 
 
 class ArtifactValidationError(KeyframePipelineError):
-    pass
+    """A serialized result does not match its schema/invariants."""
 
 
 class OutputAlreadyExistsError(KeyframePipelineError):
-    pass
+    """A target exists while overwrite is disabled."""
