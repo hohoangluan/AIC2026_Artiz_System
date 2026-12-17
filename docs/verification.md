@@ -1,13 +1,22 @@
 # Verification record
 
-Checks run against this local repository snapshot:
+Checks run on this snapshot on 2026-12-17 with Python 3.11:
 
-- Indexing pure unit tests: 10 passed with Python 3.11. Integration tests are gated because they require the external database stack.
-- Retrieval backend tests: 159 passed, 46 skipped with `SKIP_LIVE=1`.
-- Keyframe component tests: 9 passed without importing the external BEiT-3/Torch runtime.
-- SigLIP2 contract tests: 3 passed with a fake backend; model inference remains an external GPU step.
-- Portable path configuration test: 1 passed after the `offline/` and `services/` restructure.
-- UI dependencies were previously installed from the committed lockfile with pnpm 11.8.0. The current host has no Node runtime, so the final Vite build must be run on a Node 20.19+ machine.
-- Docker Compose syntax was checked with `docker compose config --quiet`; containers were not started and existing databases were not changed.
+| Check | Result |
+| --- | --- |
+| Retrieval backend unit tests (`-m 'not live'`) | 194 passed |
+| Indexing unit tests (`-m 'not integration'`) | 15 passed |
+| Keyframe component tests | 15 passed |
+| SigLIP2 contract tests with a fake backend | 3 passed |
+| External data directory test | 1 passed |
+| UI type check and production build (Node 24, pnpm 11.8.0, frozen lockfile) | passed |
+| UI ASR comparison tests | 3 passed |
+| Docker Compose files of indexing, nginx and ui (`docker compose config`) | valid |
+| nginx template rendered and checked with `nginx -t` | valid |
+| `image_main.py` reading existing data through `DATA_ROOT`: frame info, image, thumbnail, video range | passed |
 
-The UI build needs Node 20.19+; the host Node shim became unavailable after the runtime image changed, so no build-pass claim is made here. FastAPI startup deprecation warnings are environment/library warnings.
+Not run on this snapshot:
+
+- Live and integration tests, because they need a disposable database stack.
+- GPU search in this layout. The same backend code serves the team's deployment; only paths and comments differ.
+- The offline stages end to end. Their default paths were rewired to `offline/paths.sh`, and only the shell syntax and the caption merge step were checked.

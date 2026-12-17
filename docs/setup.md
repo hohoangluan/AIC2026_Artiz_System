@@ -4,49 +4,56 @@ These commands describe the reproducible source workflow. GPU inference, large m
 
 ## Prerequisites
 
-- Linux with Docker Compose, NVIDIA Container Toolkit and a CUDA-capable GPU for GPU layers.
-- Python 3.10+ for Layer 2 and Layer 4; Python 3.11 is used by Layer 5 images.
+- Linux with Docker Compose, NVIDIA Container Toolkit and a CUDA-capable GPU.
+- Python 3.11 for the retrieval backend; any Python 3.8+ for the offline shell wrappers.
 - Node 20.19+ and pnpm 11 for the React UI.
-- External weights: TransNetV2, vinai/PhoWhisper-large, BEiT-3 Large plus tokenizer, and google/siglip2-so400m-patch14-384.
-- Raw challenge videos and writable directories for generated artifacts.
+- ffmpeg on the host.
+- A Gemma 4 endpoint or a Google AI Studio key for OCR and captions (`offline/05_gemma_ocr_caption/.env.example`).
 
-Copy `services/retrieval_app/.env.example` to `services/retrieval_app/.env`. Copy `services/indexing/.env.example` to `services/indexing/.env` when using the Read API. Never commit either file.
+Weights download on first use: ChunkFormer, SigLIP2, bge-m3 and Vietnamese_Embedding from Hugging Face, BEiT-3 and the OCR models through `download_weights.sh`. TransNetV2 weights are in the repository.
 
-## Run preparation layers
+## Data layout
 
-    cd offline/01_av_preprocessing
-    ./run_batch1.sh
-    cd ../02_keyframe_extraction/shot_transcript
-    ./run_batch1.sh
-    cd ..
-    ./run.sh pipeline_g
-    cd ../../03_ocr
-    ./run_batch1.sh
-    cd ../04_embedding_extraction
-    ./run_batch1.sh
+Put videos in `dataset/<batch>/videos/`. Everything generated goes to `output/<batch>/`. To keep data outside the repository, export `DATA_ROOT=/path` before running the scripts and set the same value in `services/retrieval_app/.env`.
 
-The wrappers choose a GPU with available memory unless GPU_ID is set. Outputs, caches and model files are ignored by Git.
+## Build the indexes
 
-## Build indexes and run the app
-
+    cp offline/05_gemma_ocr_caption/.env.example offline/05_gemma_ocr_caption/.env
     cd services/indexing
     ./run.sh up
     ./run.sh init
-    ./run.sh ingest-batch1
-    cd ../retrieval_app/ui
-    ./build.sh
-    cd ..
+    cd ../../offline
+    BATCH=batch1 ./run_pipeline.sh
+    BATCH=batch2 ./run_pipeline.sh
+
+`offline/README.md` describes each stage and how to run it alone.
+
+## Run the app
+
+Follow the setup section of `services/retrieval_app/README.md`, then:
+
+    cd services/retrieval_app
     ./run.sh
 
-Open http://localhost:8445. The Layer 5 Read API is at http://localhost:8021 when its api service is running. GET /health is public; search routes require X-API-Key when API_KEY is configured.
+Open http://localhost:8445. The Read API is at http://localhost:8021 when its api service is running.
+
+## Enable caption retrieval
+
+    offline/05_gemma_ocr_caption/run_caption.sh
+
+Then set `RRF_W_CAPTION=3` in `services/retrieval_app/.env` and restart the app.
 
 ## Source-only checks
 
-    cd offline/04_embedding_extraction
-    PYTHONPATH=. python -m pytest -q
-    cd ../../services/indexing
+    cd services/retrieval_app/backend
+    SKIP_LIVE=1 PYTHONPATH=. python -m pytest -q -m 'not live'
+    cd ../../indexing
     python -m pytest -q -m 'not integration'
-    cd ../retrieval_app/backend
-    PYTHONPATH=. python -m pytest -q -m 'not live'
+    cd ../../offline/04_embedding_extraction
+    PYTHONPATH=. python -m pytest -q
+    cd ../02_keyframe_extraction
+    python -m pytest -q          # needs torch, torchvision, timm and torchscale
+    cd ../..
+    python -m pytest -q tests
 
-These checks do not create indexes or call DRES. Live tests require a disposable local database stack.
+These checks do not create indexes or call DRES. Live and integration tests require a disposable local database stack.

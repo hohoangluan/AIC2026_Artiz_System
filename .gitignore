@@ -4,6 +4,7 @@
 !.env.example
 *.pem
 *.key
+*.crt
 
 # Python / JavaScript environments
 __pycache__/
@@ -23,7 +24,11 @@ dist/
 # Models, datasets and generated artifacts
 dataset/
 dataset_batch1/
-checkpoint/
+checkpoint/*
+!offline/02_keyframe_extraction/checkpoint/
+offline/02_keyframe_extraction/checkpoint/beit-3/*
+!offline/02_keyframe_extraction/checkpoint/beit-3/beit3.spm
+experiments/
 unilm/
 .model_cache/
 .hf_cache/
@@ -32,6 +37,7 @@ artifacts/
 benchmark*/
 output*/
 shards*/
+.shard_frames/
 batch1/
 volumes/
 *.npy
@@ -48,6 +54,9 @@ volumes/
 *.mp3
 *.faiss
 *.index
+!offline/01_av_preprocessing/transnetv2/**/*.index
+*.sqlite*
+*.ckpt
 *.jsonl
 *.done
 
@@ -55,6 +64,8 @@ volumes/
 *.log
 *.pid
 *.tmp
+*.bak*
+tsconfig.tsbuildinfo
 .nfs*
 aic2026
 .DS_Store

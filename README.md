@@ -10,17 +10,18 @@ The main application is `services/retrieval_app/`. The `offline/` stages prepare
 
     raw .mp4
       |
-      +-- offline/01_av_preprocessing       shots + ASR
+      +-- offline/01_av_preprocessing       TransNetV2 shots + ChunkFormer ASR
       +-- offline/02_keyframe_extraction   Pipeline G + transcript mapping
-      +-- offline/03_ocr                    PaddleOCR + VietOCR
+      +-- offline/03_ocr                    DeepSolo + PARSeq-VN (local GPU)
       +-- offline/04_embedding_extraction  SigLIP2 vectors (1152-d)
+      +-- offline/05_gemma_ocr_caption     Gemma 4 OCR + captions (HTTP API)
       +-- services/indexing                MongoDB + Elasticsearch + Milvus
                              |
-                             +-- services/retrieval_app: FastAPI + React UI
-                                  vector/OCR/ASR -> weighted RRF ->
+                             +-- services/retrieval_app: nginx + FastAPI + React UI
+                                  vector/OCR/ASR/caption -> weighted RRF ->
                                   temporal alignment -> inspection/submission
 
-The online path runs vector, OCR and ASR retrieval in parallel. Weighted Reciprocal Rank Fusion combines their rankings without adding incompatible cosine and BM25 scores. A multi-stage query retrieves each event independently and aligns candidates in video time. The API keeps frame_idx (the original MP4 frame submitted to the challenge) separate from keyframe_id (the internal database join key).
+The online path runs vector, OCR, ASR and caption retrieval in parallel. Caption retrieval has three branches: BM25, bge-m3 and Vietnamese_Embedding. Weighted Reciprocal Rank Fusion combines their rankings without adding incompatible cosine and BM25 scores. A multi-stage query retrieves each event independently and aligns candidates in video time. The API keeps frame_idx (the original MP4 frame submitted to the challenge) separate from keyframe_id (the internal database join key).
 
 ## Repository layout
 
@@ -28,16 +29,19 @@ The online path runs vector, OCR and ASR retrieval in parallel. Weighted Recipro
 | --- | --- |
 | offline/01_av_preprocessing/ | GPU shot detection and Vietnamese ASR |
 | offline/02_keyframe_extraction/ | Production Pipeline G keyframes and transcript mapping |
-| offline/03_ocr/ | OCR recognition, local correction and recognizer merge |
+| offline/03_ocr/ | Local GPU OCR (DeepSolo + PARSeq-VN) with diacritic correction |
 | offline/04_embedding_extraction/ | SigLIP2 embedding artifacts |
+| offline/05_gemma_ocr_caption/ | Gemma 4 OCR and captions, caption vectors and their Milvus collections |
+| offline/run_pipeline.sh | Runs stages 01-05 and the ingest for one batch, resumable |
 | services/indexing/ | Dockerized Milvus, Elasticsearch, MongoDB and Read API |
 | services/retrieval_app/backend/ | FastAPI routes, retrieval core, temporal alignment and submission stores |
 | services/retrieval_app/ui/ | React 19 + Vite search and review UI |
+| services/retrieval_app/nginx/ | Single public port: UI, media files and load balancing of /search |
 | docs/ | Architecture, setup, portfolio notes and verification evidence |
 
 ## What is intentionally absent
 
-This snapshot contains only the competition path. Alternative keyframe pipelines A–F, the legacy search_module, independent detector experiments, OCR experiments, generated datasets/indexes, model weights, caches, logs and credentials are excluded. Optional object metadata fields remain in the index contract because the online API can consume external detections.
+This snapshot contains only the competition path. Alternative keyframe pipelines A–F, the legacy search_module, independent detector experiments, OCR experiments, ranking evaluations, generated datasets/indexes, caches, logs and credentials are excluded. Model weights are downloaded by scripts, except the small TransNetV2 weights (about 35 MB), which are vendored because the upstream copy can no longer be cloned. Optional object metadata fields remain in the index contract because the online API can consume external detections.
 
 ## Quick start
 
